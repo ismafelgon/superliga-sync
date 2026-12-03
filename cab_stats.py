@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """
 Sincroniza partidos, jugadores, estadísticas PFSY y jugadas de anotación en Supabase.
-- NUNCA duplica partidos ni filas en jugadores_jornadas.
-- Modo en vivo (--vivo): consulta en Supabase qué partidos están en curso y actualiza
-  únicamente esos partidos cada 30 segundos.
+Soporta múltiples torneos ('superliga' y 'primera_a') con ambos calendarios embebidos
+en el código (admite tanto nombres completos como abreviaciones en los cruces).
 
   pip install supabase requests
-  python cab_stats.py                  # Sincronización completa
-  python cab_stats.py --vivo           # Bucle cada 30s solo para partidos en curso
-  python cab_stats.py --vivo --esperar # Sigue vigilando aunque aún no haya empezado ninguno
+
+  Antes de correrlo (PowerShell):
+    $env:SUPABASE_SECRET_KEY="tu_clave"
+
+  python cab_stats.py                    # Sincroniza Superliga (por defecto)
+  python cab_stats.py --liga primera_a   # Sincroniza Primera A
+  python cab_stats.py --liga todas       # Sincroniza Superliga y Primera A
+  python cab_stats.py --vivo             # Bucle cada 30s para partidos en curso (ambos torneos)
+  python cab_stats.py --vivo --esperar   # Sigue vigilando aunque aún no haya empezado ninguno
   python cab_stats.py --forzar
-  python cab_stats.py 123456
+  python cab_stats.py 123456 --liga primera_a
 """
 import hashlib
 import json
@@ -21,16 +26,61 @@ import threading
 import time
 import unicodedata
 import uuid
-from datetime import datetime, timezone, timedelta
+from datetime import datetime
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from supabase import create_client, Client
 
-SUPABASE_URL = "https://azcaadnopzthgwnqwolt.supabase.co"
+SUPABASE_URL = "https://bbkryilhstefmsxetknm.supabase.co"
 SUPABASE_SECRET_KEY = os.environ.get("SUPABASE_SECRET_KEY", "")
 
-JORNADAS_DATA = {
+ABREVIACIONES_EQUIPOS = {
+    "ALB": "alba maciel",
+    "ALU": "alumni",
+    "ATA": "atalaya",
+    "ASC": "atlantic sportsmen club",
+    "CAL": "calzada",
+    "CAO": "caova",
+    "MAC": "club maciel",
+    "ECH": "echesortu",
+    "TAL": "el tala",
+    "CAF": "fisherton",
+    "GER": "gimnasia y esgrima rosario",
+    "GRB": 'gimnasia y esgrima rosario "b"',
+    "LIB": "libertad rosario",
+    "LRE": "los rosarinos estudiantil",
+    "PSM": "municipalidad de puerto san martin",
+    "NSA": "nautico sportivo avellaneda",
+    "NOB": "newell's old boys",
+    "PAG": "paganini alumni",
+    "CAP": "provincial rosario",
+    "RED": "red star",
+    "REG": "regatas rosario",
+    "ROS": "rosario central",
+    "SAL": "saladillo",
+    "STE": "san telmo",
+    "SPA": "sportivo america",
+    "SPF": "sportivo federal",
+    "SPU": "sportsmen unidos",
+    "TAS": "talleres arroyo seco",
+    "TRP": "talleres r.p.b.",
+    "CAT": "temperley",
+    "TIR": "tiro suizo",
+    "UAS": "union arroyo seco",
+    "USR": "union sionista",
+    "UYP": "union y progreso",
+}
+
+ALIAS_SLUGS_EQUIPOS = {
+    "puerto_san_martin": "municipalidad_de_puerto_san_martin",
+    "m_puerto_san_martin": "municipalidad_de_puerto_san_martin",
+    "munic_puerto_san_martin": "municipalidad_de_puerto_san_martin",
+    "municipalidad_puerto_san_martin": "municipalidad_de_puerto_san_martin",
+    "psm": "municipalidad_de_puerto_san_martin",
+}
+
+JORNADAS_SUPERLIGA = {
   "1": ["atlantic sportsmen club vs alumni", "sportivo america vs sportsmen unidos", "union arroyo seco vs tiro suizo", "atalaya vs regatas rosario", "temperley vs rosario central", "nautico sportivo avellaneda vs gimnasia y esgrima rosario", "el tala vs caova", "provincial rosario vs union y progreso"],
   "2": ["regatas rosario vs provincial rosario", "alumni vs union arroyo seco", "union y progreso vs el tala", "caova vs atlantic sportsmen club", "rosario central vs atalaya", "tiro suizo vs sportsmen unidos", "gimnasia y esgrima rosario vs temperley", "nautico sportivo avellaneda vs sportivo america"],
   "3": ["union arroyo seco vs caova", "sportivo america vs tiro suizo", "el tala vs regatas rosario", "provincial rosario vs rosario central", "atlantic sportsmen club vs union y progreso", "atalaya vs gimnasia y esgrima rosario", "temperley vs nautico sportivo avellaneda", "sportsmen unidos vs alumni"],
@@ -69,6 +119,181 @@ JORNADAS_DATA = {
   "36": ["gimnasia y esgrima rosario vs sportsmen unidos", "temperley vs provincial rosario"],
   "37": ["sportsmen unidos vs gimnasia y esgrima rosario", "provincial rosario vs temperley"],
   "38": ["gimnasia y esgrima rosario vs sportsmen unidos", "temperley vs provincial rosario"],
+  "39": ["temperley vs gimnasia y esgrima rosario"],
+  "40": ["gimnasia y esgrima rosario vs temperley"],
+  "41": ["temperley vs gimnasia y esgrima rosario"],
+}
+
+JORNADAS_PRIMERA_A = {
+    "1": [
+        "GRB vs PAG", "TAS vs PSM", "ECH vs RED", "USR vs LRE",
+        "NOB vs SAL", "SPF vs TRP", "STE vs CAF", "CAL vs LIB"
+    ],
+    "2": [
+        "RED vs TAS", "LRE vs ECH", "SAL vs USR", "TRP vs NOB",
+        "CAF vs SPF", "LIB vs STE", "PSM vs PAG", "CAL vs GRB"
+    ],
+    "3": [
+        "STE vs CAL", "SPF vs LIB", "NOB vs CAF", "USR vs TRP",
+        "ECH vs SAL", "TAS vs LRE", "PAG vs RED", "GRB vs PSM"
+    ],
+    "4": [
+        "SAL vs TAS", "TRP vs ECH", "CAF vs USR", "LIB vs NOB",
+        "CAL vs SPF", "RED vs PSM", "LRE vs PAG", "STE vs GRB"
+    ],
+    "5": [
+        "SPF vs STE", "NOB vs CAL", "USR vs LIB", "ECH vs CAF",
+        "TAS vs TRP", "PAG vs SAL", "PSM vs LRE", "GRB vs RED"
+    ],
+    "6": [
+        "CAF vs TAS", "LIB vs ECH", "CAL vs USR", "STE vs NOB",
+        "LRE vs RED", "SAL vs PSM", "TRP vs PAG", "SPF vs GRB"
+    ],
+    "7": [
+        "NOB vs SPF", "USR vs STE", "ECH vs CAL", "TAS vs LIB",
+        "PAG vs CAF", "PSM vs TRP", "RED vs SAL", "GRB vs LRE"
+    ],
+    "8": [
+        "CAL vs TAS", "STE vs ECH", "SPF vs USR", "SAL vs LRE",
+        "TRP vs RED", "CAF vs PSM", "LIB vs PAG", "NOB vs GRB"
+    ],
+    "9": [
+        "USR vs NOB", "ECH vs SPF", "TAS vs STE", "PAG vs CAL",
+        "PSM vs LIB", "RED vs CAF", "LRE vs TRP", "GRB vs SAL"
+    ],
+    "10": [
+        "SPF vs TAS", "NOB vs ECH", "TRP vs SAL", "CAF vs LRE",
+        "LIB vs RED", "CAL vs PSM", "STE vs PAG", "USR vs GRB"
+    ],
+    "11": [
+        "ECH vs USR", "TAS vs NOB", "PAG vs SPF", "PSM vs STE",
+        "RED vs CAL", "LRE vs LIB", "SAL vs CAF", "GRB vs TRP"
+    ],
+    "12": [
+        "USR vs TAS", "CAF vs TRP", "LIB vs SAL", "CAL vs LRE",
+        "STE vs RED", "SPF vs PSM", "NOB vs PAG", "ECH vs GRB"
+    ],
+    "13": [
+        "TAS vs ECH", "PAG vs USR", "PSM vs NOB", "RED vs SPF",
+        "LRE vs STE", "SAL vs CAL", "TRP vs LIB", "GRB vs CAF"
+    ],
+    "14": [
+        "LIB vs CAF", "CAL vs TRP", "STE vs SAL", "SPF vs LRE",
+        "NOB vs RED", "USR vs PSM", "ECH vs PAG", "TAS vs GRB"
+    ],
+    "15": [
+        "PAG vs TAS", "PSM vs ECH", "RED vs USR", "LRE vs NOB",
+        "SAL vs SPF", "TRP vs STE", "CAF vs CAL", "GRB vs LIB"
+    ],
+    "16": [
+        "PSM vs TAS", "RED vs ECH", "LRE vs USR", "SAL vs NOB",
+        "TRP vs SPF", "CAF vs STE", "LIB vs CAL", "PAG vs GRB"
+    ],
+    "17": [
+        "GRB vs CAL", "STE vs LIB", "SPF vs CAF", "NOB vs TRP",
+        "USR vs SAL", "ECH vs LRE", "TAS vs RED", "PAG vs PSM"
+    ],
+    "18": [
+        "LRE vs TAS", "SAL vs ECH", "TRP vs USR", "CAF vs NOB",
+        "LIB vs SPF", "CAL vs STE", "RED vs PAG", "PSM vs GRB"
+    ],
+    "19": [
+        "GRB vs STE", "SPF vs CAL", "NOB vs LIB", "USR vs CAF",
+        "ECH vs TRP", "TAS vs SAL", "PAG vs LRE", "PSM vs RED"
+    ],
+    "20": [
+        "TRP vs TAS", "CAF vs ECH", "LIB vs USR", "CAL vs NOB",
+        "STE vs SPF", "LRE vs PSM", "SAL vs PAG", "RED vs GRB"
+    ],
+    "21": [
+        "GRB vs SPF", "NOB vs STE", "USR vs CAL", "ECH vs LIB",
+        "TAS vs CAF", "PAG vs TRP", "PSM vs SAL", "RED vs LRE"
+    ],
+    "22": [
+        "LIB vs TAS", "CAL vs ECH", "STE vs USR", "SPF vs NOB",
+        "SAL vs RED", "TRP vs PSM", "CAF vs PAG", "LRE vs GRB"
+    ],
+    "23": [
+        "GRB vs NOB", "USR vs SPF", "ECH vs STE", "TAS vs CAL",
+        "PAG vs LIB", "PSM vs CAF", "RED vs TRP", "LRE vs SAL"
+    ],
+    "24": [
+        "STE vs TAS", "SPF vs ECH", "NOB vs USR", "TRP vs LRE",
+        "CAF vs RED", "LIB vs PSM", "CAL vs PAG", "SAL vs GRB"
+    ],
+    "25": [
+        "GRB vs USR", "ECH vs NOB", "TAS vs SPF", "PAG vs STE",
+        "PSM vs CAL", "RED vs LIB", "LRE vs CAF", "SAL vs TRP"
+    ],
+    "26": [
+        "NOB vs TAS", "USR vs ECH", "CAF vs SAL", "LIB vs LRE",
+        "CAL vs RED", "STE vs PSM", "SPF vs PAG", "TRP vs GRB"
+    ],
+    "27": [
+        "GRB vs ECH", "TAS vs USR", "PAG vs NOB", "PSM vs SPF",
+        "RED vs STE", "LRE vs CAL", "SAL vs LIB", "TRP vs CAF"
+    ],
+    "28": [
+        "ECH vs TAS", "LIB vs TRP", "CAL vs SAL", "STE vs LRE",
+        "SPF vs RED", "NOB vs PSM", "USR vs PAG", "CAF vs GRB"
+    ],
+    "29": [
+        "GRB vs TAS", "PAG vs ECH", "PSM vs USR", "RED vs NOB",
+        "LRE vs SPF", "SAL vs STE", "TRP vs CAL", "CAF vs LIB"
+    ],
+    "30": [
+        "CAL vs CAF", "STE vs TRP", "SPF vs SAL", "NOB vs LRE",
+        "USR vs RED", "ECH vs PSM", "TAS vs PAG", "LIB vs GRB"
+    ],
+    "31": [
+        "LRE vs NOB", "CAL vs USR", "SPF vs TAS", "RED vs TRP"
+    ],
+    "32": [
+        "NOB vs LRE", "USR vs CAL", "TAS vs SPF", "TRP vs RED"
+    ],
+    "33": [
+        "CAL vs USR", "SPF vs TAS"
+    ],
+    "34": [
+        "STE vs RED", "CAF vs SPF", "LIB vs CAL", "ECH vs LRE"
+    ],
+    "35": [
+        "RED vs STE", "SPF vs CAF", "CAL vs LIB", "LRE vs ECH"
+    ],
+    "36": [
+        "ECH vs LRE"
+    ],
+    "37": [
+        "STE vs ECH", "CAF vs LIB"
+    ],
+    "38": [
+        "ECH vs STE", "LIB vs CAF"
+    ],
+    "39": [
+        "STE vs ECH"
+    ],
+    "40": [
+        "LIB vs ECH"
+    ],
+    "41": [
+        "ECH vs LIB"
+    ],
+    "42": [
+        "LIB vs ECH"
+    ]
+}
+
+TORNEOS_CONFIG = {
+    "superliga": {
+        "nombre_api": "ARBB MAYORES MASCULINO 2026",
+        "jornadas_data": JORNADAS_SUPERLIGA,
+        "prefijo_id": "",
+    },
+    "primera_a": {
+        "nombre_api": "ARBB MAYORES MASCULINO 2026",
+        "jornadas_data": JORNADAS_PRIMERA_A,
+        "prefijo_id": "",
+    },
 }
 
 BASE = "https://appaficioncabb.indalweb.net/"
@@ -81,10 +306,33 @@ INTERVALO_VIVO_SEG = 30
 
 _thread_local = threading.local()
 _sesion_cache = None
+_fixture_api_cache = {}
+_jugadas_count_cache = {}
+_ultimo_hash_stats = {}
 
 
 def get_supabase() -> Client:
+    if not SUPABASE_SECRET_KEY:
+        sys.exit('🔑 Falta la clave de Supabase. En PowerShell: $env:SUPABASE_SECRET_KEY="tu_clave"')
     return create_client(SUPABASE_URL, SUPABASE_SECRET_KEY)
+
+
+def _sb_retry(fn, intentos=4, espera_base=4.0):
+    """Reintenta llamadas a Supabase ante caídas temporales 522/5xx o timeouts de red."""
+    ultimo_err = None
+    for i in range(intentos):
+        try:
+            return fn()
+        except Exception as e:
+            ultimo_err = e
+            msg = str(e)
+            es_transitorio = any(code in msg for code in ("522", "502", "503", "504", "500", "timed out", "Connection", "EOF"))
+            if not es_transitorio or i == intentos - 1:
+                raise
+            espera = espera_base * (i + 1)
+            print(f"   ⚠️  Supabase ocupado/522 (intento {i + 1}/{intentos}). Reintentando en {int(espera)}s...")
+            time.sleep(espera)
+    raise ultimo_err
 
 
 def get_session() -> requests.Session:
@@ -140,25 +388,33 @@ def normalizar(txt: str) -> str:
     return re.sub(r"[^A-Z0-9]+", " ", s.upper()).strip()
 
 
-def es_equipo_b(p: dict) -> bool:
-    if not isinstance(p, dict):
+def _tiene_marcador_b(nombre: str) -> bool:
+    if not nombre:
         return False
-    for campo in ("NombreEquipoLocal", "NombreEquipoVisitante", "local", "visitante", "equipolocal", "equipovisitante"):
-        nombre = str(p.get(campo) or "").upper()
-        if nombre and re.search(r'(?:["\'\-\(\s]|^)B(?:["\'\-\)\s]|$)', nombre):
-            return True
-    return False
+    return bool(re.search(r'(?:["\'\-\(\s]|^)B(?:["\'\-\)\s]|$)', str(nombre).upper().strip()))
+
+
+def _sin_marcador_b(nombre: str) -> str:
+    s = normalizar(nombre)
+    s = re.sub(r'(?:^|\s)B(?:\s|$)', ' ', s)
+    return re.sub(r'\s+', ' ', s).strip()
 
 
 def equipos_coinciden(nombre_a: str, nombre_b: str) -> bool:
-    na, nb = normalizar(nombre_a), normalizar(nombre_b)
+    if not nombre_a or not nombre_b:
+        return False
+    if _tiene_marcador_b(nombre_a) != _tiene_marcador_b(nombre_b):
+        return False
+
+    na = _sin_marcador_b(nombre_a).replace("NEWELL S", "NEWELLS")
+    nb = _sin_marcador_b(nombre_b).replace("NEWELL S", "NEWELLS")
     if not na or not nb:
         return False
     if na == nb:
         return True
     if re.search(rf"(?:^|\s){re.escape(na)}(?:$|\s)", nb) or re.search(rf"(?:^|\s){re.escape(nb)}(?:$|\s)", na):
         return True
-    stop = {"CLUB", "ATLETICO", "SPORTIVO", "DEPORTIVO", "SOCIAL", "Y", "DE", "DEL", "LA", "EL", "ROSARIO", "BBC"}
+    stop = {"CLUB", "ATLETICO", "SPORTIVO", "DEPORTIVO", "SOCIAL", "Y", "DE", "DEL", "LA", "EL", "ROSARIO", "BBC", "MUNICIPALIDAD", "M", "MUNIC"}
     ta = {w for w in na.split() if w not in stop and len(w) > 1}
     tb = {w for w in nb.split() if w not in stop and len(w) > 1}
     if not ta or not tb:
@@ -185,7 +441,6 @@ def _es_tiempo_cero(val) -> bool:
 
 
 def _formatear_tiempo_jugado(low: dict) -> str:
-    """Normaliza los minutos jugados a formato MM:SS desde segundos, decimal o texto."""
     raw = None
     for k in (
         "tiempojugado", "tiempo_jugado", "minutosjugados", "minutos_jugados",
@@ -318,24 +573,29 @@ def calcular_pfsy(st: dict) -> float:
 # API CABB
 # ==============================================================================
 def probar_variantes(base_v2, id_disp, key, id_partido):
+    combinado = {}
     intentos = [
         ("envivo/estadisticas.ashx", {"id_partido": id_partido}),
-        ("envivo/estadisticas.ashx", {"idpartido": id_partido}),
         ("envivo/partido.ashx", {"id_partido": id_partido}),
+        ("envivo/estadisticas.ashx", {"idpartido": id_partido}),
         ("envivo/partido.ashx", {"idpartido": id_partido}),
         ("partidos.ashx", {"accion": "detalle", "id_partido": id_partido}),
     ]
     for ep, extra in intentos:
         try:
             d = post_seguro(base_v2 + ep, {"id_dispositivo": id_disp, "key": key, **extra})
+            if DEBUG:
+                print(f"      [DEBUG] {ep} {extra} -> resultado={d.get('resultado') if isinstance(d, dict) else type(d)} error={d.get('error') if isinstance(d, dict) else ''}")
             if isinstance(d, dict) and d.get("resultado") == "correcto" and d.get("error") != "sin datos":
-                return d
+                combinado.update(d)
+                if "estadisticas" in combinado and "partido" in combinado:
+                    break
         except SystemExit:
             raise
         except Exception as e:
             if DEBUG:
                 print(f"      [DEBUG] {ep} -> {e}")
-    return None
+    return combinado or None
 
 
 def _g(d, *names, default=""):
@@ -391,9 +651,13 @@ def _normalizar_flex(p: dict) -> dict:
 
 
 def _obtener_fixture_por_categoria(base_v2, id_disp, key, filtro_torneo):
+    clave_cache = normalizar(filtro_torneo or "")
+    if clave_cache in _fixture_api_cache:
+        return _fixture_api_cache[clave_cache]
+
     base = {"id_dispositivo": id_disp, "key": key}
     catalogo = {}
-    objetivo = normalizar(filtro_torneo or "")
+    objetivo = clave_cache
 
     cats = {}
     for texto in dict.fromkeys([filtro_torneo or "", " ".join((filtro_torneo or "").split()[:2])]):
@@ -454,7 +718,11 @@ def _obtener_fixture_por_categoria(base_v2, id_disp, key, filtro_torneo):
                         catalogo[np["IdPartido"]] = np
                 if items:
                     break
-    return list(catalogo.values())
+
+    resultado = list(catalogo.values())
+    if resultado and clave_cache:
+        _fixture_api_cache[clave_cache] = resultado
+    return resultado
 
 
 def _obtener_fixture_por_equipos(base_v2, id_disp, key, equipos_db: list) -> list:
@@ -462,10 +730,11 @@ def _obtener_fixture_por_equipos(base_v2, id_disp, key, equipos_db: list) -> lis
     base = {"id_dispositivo": id_disp, "key": key}
     for eq in equipos_db:
         eid = str(eq.get("id") or "").strip()
-        if not eid or not eid.isdigit():
+        eid_num = re.sub(r"\D", "", eid)
+        if not eid_num:
             continue
         try:
-            f = post_seguro(base_v2 + "equipo.ashx", {**base, "accion": "fasesGrupos", "id_equipo": eid})
+            f = post_seguro(base_v2 + "equipo.ashx", {**base, "accion": "fasesGrupos", "id_equipo": eid_num})
         except Exception:
             continue
         combos = []
@@ -478,13 +747,13 @@ def _obtener_fixture_por_equipos(base_v2, id_disp, key, equipos_db: list) -> lis
                 for r in rondas:
                     combos.append((idf, "" if playoff else g, r))
         for idf, g, r in combos:
-            payload = {"accion": "horariosJornadas", "id_equipo": eid, "id_fase": idf, "id_grupo": g, "id_ronda": r,
+            payload = {"accion": "horariosJornadas", "id_equipo": eid_num, "id_fase": idf, "id_grupo": g, "id_ronda": r,
                        "fecha_inicial": "2026-01-01 00:00", "fecha_final": "2026-12-31 23:59"}
             try:
                 d = post_seguro(base_v2 + "equipo.ashx", {**base, **payload})
                 for raw in _recolectar_partidos_flex(d):
                     np = _normalizar_flex(raw)
-                    if np["IdPartido"] and not es_equipo_b(np):
+                    if np["IdPartido"]:
                         catalogo[np["IdPartido"]] = np
             except Exception:
                 pass
@@ -494,50 +763,107 @@ def _obtener_fixture_por_equipos(base_v2, id_disp, key, equipos_db: list) -> lis
 # ==============================================================================
 # EXTRACCIÓN Y SUBIDA A SUPABASE
 # ==============================================================================
-_CLAVES_JUGADA = {"accion_tipo", "accion", "tipo_accion", "id_accion", "idaccion", "puntos", "tanteo_local", "marcador_local"}
+_CLAVES_JUGADA = {"accion_tipo", "accion", "tipo_accion", "id_accion", "idaccion", "tanteo_local", "marcador_local", "id_jugada", "idjugada"}
+_CLAVES_EXCLUSION_BOXSCORE = {"tiempojugado", "tiempo_jugado", "rebotedefensivo", "reboteofensivo", "asistencias", "taponescometidos", "quintetotitular"}
 
 
 def _buscar_jugadas(o, out=None):
     out = [] if out is None else out
     if isinstance(o, list):
-        if o and all(isinstance(x, dict) for x in o) and any(
-            _CLAVES_JUGADA & {k.lower() for k in x} for x in o
-        ):
-            out.extend(o)
-        else:
-            for v in o:
-                _buscar_jugadas(v, out)
+        if o and all(isinstance(x, dict) for x in o):
+            claves_union = set().union(*({k.lower() for k in x} for x in o))
+            es_boxscore = bool(_CLAVES_EXCLUSION_BOXSCORE & claves_union)
+            es_jugada = bool(_CLAVES_JUGADA & claves_union)
+            if es_jugada and not es_boxscore:
+                out.extend(o)
+                return out
+        for v in o:
+            _buscar_jugadas(v, out)
     elif isinstance(o, dict):
         for v in o.values():
             _buscar_jugadas(v, out)
     return out
 
 
-def _orden_jugada(j):
-    low = {k.lower(): v for k, v in j.items()}
+def _parse_segundos_restantes(low: dict) -> float | None:
+    for k in ("tiempo", "reloj", "cronometro", "minuto", "minutos", "segundos", "tiempo_jugada", "tiempojugada"):
+        v = low.get(k)
+        if v in (None, "", "-"):
+            continue
+        s = str(v).replace(",", ".").strip()
+        if ":" in s:
+            ps = [re.sub(r"\D", "", x) for x in s.split(":")]
+            ps = [int(x) for x in ps if x != ""]
+            if len(ps) == 2:
+                return float(ps[0] * 60 + ps[1])
+            if len(ps) == 3:
+                return float(ps[0] * 3600 + ps[1] * 60 + ps[2])
+        try:
+            return float(s)
+        except Exception:
+            pass
+    return None
 
-    def num_val(*ks):
-        for k in ks:
-            v = low.get(k)
-            if v not in (None, ""):
-                s = str(v).replace(",", ".").strip()
-                if ":" in s:
-                    ps = [re.sub(r"\D", "", x) for x in s.split(":")]
-                    ps = [int(x) for x in ps if x != ""]
-                    if len(ps) == 2:
-                        return -(ps[0] * 60 + ps[1])
-                try:
-                    return float(s)
-                except Exception:
-                    pass
-        return 0.0
 
-    id_sec = num_val("id_jugada", "idjugada", "orden", "secuencia", "id")
-    per = num_val("periodo", "cuarto", "parte")
-    seg = num_val("segundos", "tiempo", "minuto", "minutos")
-    m_loc, m_vis = _marcador(low)
-    suma_marc = _to_int(m_loc, 0) + _to_int(m_vis, 0)
-    return (per, suma_marc, id_sec if id_sec > 0 else seg)
+def _extraer_marcador_jugada(low: dict) -> tuple[int | None, int | None]:
+    loc = vis = None
+    for k in ("marcador_local", "tanteo_local", "tanteolocal", "puntos_local", "puntoslocal", "local"):
+        if low.get(k) not in (None, "") and str(low.get(k)).strip().isdigit():
+            loc = int(low[k])
+            break
+    for k in ("marcador_visitante", "tanteo_visitante", "tanteovisitante", "puntos_visitante", "puntosvisitante", "visitante"):
+        if low.get(k) not in (None, "") and str(low.get(k)).strip().isdigit():
+            vis = int(low[k])
+            break
+
+    if loc is None or vis is None:
+        for k in ("marcador", "tanteo", "resultado"):
+            val = str(low.get(k) or "").strip()
+            m = re.match(r"^(\d+)\s*[-:]\s*(\d+)$", val)
+            if m:
+                loc, vis = int(m.group(1)), int(m.group(2))
+                break
+
+    return loc, vis
+
+
+def _periodo_jugada(low: dict) -> int:
+    for k in ("periodo", "cuarto", "parte", "id_periodo", "idperiodo", "num_periodo"):
+        v = low.get(k)
+        if v not in (None, ""):
+            m = re.search(r"\d+", str(v))
+            if m and int(m.group(0)) > 0:
+                return int(m.group(0))
+    return 1
+
+
+def _ordenar_jugadas_cronologico(jugadas_raw: list[dict]) -> list[dict]:
+    if not jugadas_raw:
+        return []
+
+    marcadores_validos = []
+    for j in jugadas_raw:
+        low = {k.lower(): v for k, v in j.items()}
+        ml, mv = _extraer_marcador_jugada(low)
+        if ml is not None and mv is not None:
+            marcadores_validos.append(ml + mv)
+
+    lista_base = list(jugadas_raw)
+    if len(marcadores_validos) >= 2 and marcadores_validos[0] > marcadores_validos[-1]:
+        lista_base.reverse()
+
+    def clave_orden(item_con_idx: tuple[int, dict]):
+        idx, j = item_con_idx
+        low = {k.lower(): v for k, v in j.items()}
+        per = _periodo_jugada(low)
+        ml, mv = _extraer_marcador_jugada(low)
+        tiene_marc = 0 if (ml is not None and mv is not None) else 1
+        suma_marc = (ml + mv) if (ml is not None and mv is not None) else 999999
+        seg = _parse_segundos_restantes(low)
+        reloj_desc = -seg if seg is not None else 0.0
+        return (per, tiene_marc, suma_marc, reloj_desc, idx)
+
+    return [j for _, j in sorted(enumerate(lista_base), key=clave_orden)]
 
 
 _CLAVES_FILA_JUG = {
@@ -577,18 +903,6 @@ def _extraer_listas_jugadores(datos: dict) -> tuple[list, list]:
     return loc or [], vis or []
 
 
-def _marcador(low: dict):
-    loc = vis = None
-    for k, v in low.items():
-        if v in (None, "") or not re.search(r"(punt|tanteo|marcador|resultado)", k):
-            continue
-        if "local" in k:
-            loc = v
-        elif "visit" in k:
-            vis = v
-    return loc, vis
-
-
 _IDX_JUG = {}
 _IDX_JUG_POR_ID = {}
 _EXISTENTES = set()
@@ -607,10 +921,16 @@ def _clave_nombre(n) -> frozenset:
     return frozenset(normalizar(n).split())
 
 
-def _leer_todo(sb, tabla, cols="*"):
+def _leer_todo(sb, tabla, cols="*", eq_col=None, eq_val=None):
     out, i = [], 0
     while True:
-        r = sb.table(tabla).select(cols).range(i, i + 999).execute().data or []
+        def _fetch():
+            q = sb.table(tabla).select(cols)
+            if eq_col and eq_val is not None:
+                q = q.eq(eq_col, eq_val)
+            return q.range(i, i + 999).execute().data or []
+
+        r = _sb_retry(_fetch)
         out += r
         if len(r) < 1000:
             return out
@@ -618,6 +938,9 @@ def _leer_todo(sb, tabla, cols="*"):
 
 
 def _construir_indice_jugadores(rows):
+    _IDX_JUG.clear()
+    _IDX_JUG_POR_ID.clear()
+    _EXISTENTES.clear()
     for r in rows:
         jid = str(r["id"])
         eq_id = str(r.get("equipo_id") or "")
@@ -711,15 +1034,23 @@ def _jugador_de_jugada(low, jugadores_map, hint):
     return None, nombre
 
 
-def _resolver_equipo_id(nombre: str, id_api: str, equipos_db: list) -> str:
-    if id_api:
-        for eq in equipos_db:
-            if str(eq["id"]) == str(id_api):
-                return str(eq["id"])
-    for eq in equipos_db:
-        if equipos_coinciden(nombre, eq.get("nombre", "")):
-            return str(eq["id"])
-    return limpiar_id(id_api or normalizar(nombre).replace(" ", "_"))
+def _slug_equipo(nombre: str) -> str:
+    norm = normalizar(nombre).lower()
+    slug = limpiar_id(re.sub(r"\s+", "_", norm))
+    return ALIAS_SLUGS_EQUIPOS.get(slug, slug)
+
+
+def _resolver_equipo_id(nombre: str, id_api: str, equipos_torneo: list, prefijo_id: str = "") -> str:
+    slug_nombre = _slug_equipo(nombre)
+    if slug_nombre:
+        for eq in equipos_torneo:
+            if str(eq["id"]) == slug_nombre:
+                return slug_nombre
+    for eq in equipos_torneo:
+        eid = str(eq["id"])
+        if not eid.startswith("pa_") and equipos_coinciden(nombre, eq.get("nombre", "")):
+            return eid
+    return slug_nombre
 
 
 def _nombre_apellido_coma(nombre_raw: str) -> str:
@@ -733,6 +1064,7 @@ def _nombre_apellido_coma(nombre_raw: str) -> str:
 
 
 _warn_jug = [False]
+_debug_jugada_impresa = [False]
 
 
 def _obtener_todas_las_jugadas_api(base_v2, id_disp, key, partido_id_api, datos):
@@ -752,94 +1084,83 @@ def _obtener_todas_las_jugadas_api(base_v2, id_disp, key, partido_id_api, datos)
             res = post_seguro(base_v2 + ep, {"id_dispositivo": id_disp, "key": key, **extra})
             if isinstance(res, dict) and res.get("resultado") == "correcto":
                 fuentes.append(res)
+                if _buscar_jugadas(res):
+                    break
         except SystemExit:
             raise
         except Exception:
             pass
 
     jugadas_unicas = []
-    vistos = set()
+    vistos_id = set()
+    vistos_firma = set()
+
     for d in fuentes:
         for j in _buscar_jugadas(d):
             low = {k.lower(): v for k, v in j.items()}
-            clave_unica = (
-                str(low.get("id_jugada") or low.get("idjugada") or low.get("id") or ""),
+            id_jug = str(low.get("id_jugada") or low.get("idjugada") or low.get("id") or "").strip()
+
+            if id_jug and id_jug != "0":
+                if id_jug in vistos_id:
+                    continue
+                vistos_id.add(id_jug)
+                jugadas_unicas.append(j)
+                continue
+
+            seg_norm = str(_parse_segundos_restantes(low) or "")
+            firma = (
                 str(low.get("periodo") or low.get("cuarto") or ""),
-                str(low.get("segundos") or low.get("tiempo") or low.get("minuto") or ""),
-                str(low.get("accion_tipo") or low.get("accion") or ""),
-                str(_marcador(low)),
-                str(low.get("id_jugador") or low.get("idjugador") or low.get("jugador") or low.get("nombre") or ""),
+                seg_norm,
+                normalizar(str(low.get("accion_tipo") or low.get("accion") or "")),
+                str(_extraer_marcador_jugada(low)),
+                str(low.get("id_jugador") or low.get("idjugador") or low.get("dorsal") or low.get("jugador") or ""),
             )
-            if clave_unica not in vistos:
-                vistos.add(clave_unica)
+            if firma not in vistos_firma:
+                vistos_firma.add(firma)
                 jugadas_unicas.append(j)
 
     return jugadas_unicas
 
 
 def procesar_jugadas_anotacion(sb: Client, base_v2, id_disp, key, partido_id_api, partido_id_db, local_id, visit_id, datos, jugadores_map):
-    jugadas_raw = _obtener_todas_las_jugadas_api(base_v2, id_disp, key, partido_id_api, datos)
+    jugadas_raw = datos.get("_jugadas_live") if isinstance(datos, dict) and "_jugadas_live" in datos else None
+    if jugadas_raw is None:
+        jugadas_raw = _obtener_todas_las_jugadas_api(base_v2, id_disp, key, partido_id_api, datos)
     if not jugadas_raw:
         return 0
 
-    jugadas_raw = sorted(jugadas_raw, key=_orden_jugada)
+    jugadas_ordenadas = _ordenar_jugadas_cronologico(jugadas_raw)
 
     filas_jugadas = []
     prev_loc = prev_vis = orden = 0
 
-    for j in jugadas_raw:
+    for j in jugadas_ordenadas:
         low = {k.lower(): v for k, v in j.items()}
-        accion_tipo = str(low.get("accion_tipo") or low.get("accion") or "").upper()
+        accion_tipo = str(low.get("accion_tipo") or low.get("accion") or low.get("tipo_accion") or "").upper()
 
         if any(neg in accion_tipo for neg in ("FALLAD", "ERRAD", "NO ANOT", "REBOTE", "FALTA", "PERDIDA", "ROBO", "TAPON", "CAMBIO", "TIEMPO")):
-            m_loc_raw, m_vis_raw = _marcador(low)
-            if m_loc_raw is not None and m_vis_raw is not None:
-                prev_loc = max(prev_loc, _to_int(m_loc_raw, prev_loc))
-                prev_vis = max(prev_vis, _to_int(m_vis_raw, prev_vis))
+            c_loc, c_vis = _extraer_marcador_jugada(low)
+            if c_loc is not None and c_vis is not None and c_loc >= prev_loc and c_vis >= prev_vis:
+                prev_loc, prev_vis = c_loc, c_vis
             continue
 
-        m_loc_raw, m_vis_raw = _marcador(low)
-        has_score = m_loc_raw is not None and m_vis_raw is not None
-        pts = 0
-        if has_score:
-            cur_loc = _to_int(m_loc_raw, prev_loc)
-            cur_vis = _to_int(m_vis_raw, prev_vis)
-            diff_loc = cur_loc - prev_loc
-            diff_vis = cur_vis - prev_vis
-            if diff_loc > 0 and diff_vis == 0:
-                pts = diff_loc
-            elif diff_vis > 0 and diff_loc == 0:
-                pts = diff_vis
-            else:
-                pts = max(diff_loc, diff_vis)
+        cur_loc, cur_vis = _extraer_marcador_jugada(low)
+        if cur_loc is None or cur_vis is None:
+            continue
+
+        diff_loc = cur_loc - prev_loc
+        diff_vis = cur_vis - prev_vis
+
+        if diff_loc in (1, 2, 3) and diff_vis == 0:
+            pts = diff_loc
+            hint = local_id
+        elif diff_vis in (1, 2, 3) and diff_loc == 0:
+            pts = diff_vis
+            hint = visit_id
         else:
-            cur_loc, cur_vis = prev_loc, prev_vis
-            if low.get("puntos") not in (None, "", 0, "0"):
-                pts = _to_int(low.get("puntos"), 0)
-            elif "3" in accion_tipo or "TRIPLE" in accion_tipo:
-                pts = 3
-            elif "2" in accion_tipo or "DOBLE" in accion_tipo or "MATE" in accion_tipo or "VOLCADA" in accion_tipo:
-                pts = 2
-            elif "1" in accion_tipo or "LIBRE" in accion_tipo:
-                pts = 1
-
-        if pts not in (1, 2, 3):
-            if has_score:
-                prev_loc = max(prev_loc, cur_loc)
-                prev_vis = max(prev_vis, cur_vis)
+            if cur_loc >= prev_loc and cur_vis >= prev_vis:
+                prev_loc, prev_vis = cur_loc, cur_vis
             continue
-
-        lado = str(low.get("equipo") or low.get("lado") or "").upper()
-        id_eq_raw = str(low.get("id_equipo") or low.get("idequipo") or "").strip()
-        hint = ""
-        if id_eq_raw == local_id or lado in ("L", "LOCAL", "1"):
-            hint = local_id
-        elif id_eq_raw == visit_id or lado in ("V", "VISITANTE", "2"):
-            hint = visit_id
-        elif has_score and (cur_loc - prev_loc) == pts:
-            hint = local_id
-        elif has_score and (cur_vis - prev_vis) == pts:
-            hint = visit_id
 
         jid_raw, j_info = _jugador_de_jugada(low, jugadores_map, hint)
         if not jid_raw:
@@ -847,13 +1168,7 @@ def procesar_jugadas_anotacion(sb: Client, base_v2, id_disp, key, partido_id_api
             if not _warn_jug[0]:
                 _warn_jug[0] = True
                 print(f"   ⚠️  Jugada sin jugador reconocido: {json.dumps(j, ensure_ascii=False)[:400]}")
-        eq_id = j_info["equipo_id"] if jid_raw else (hint or local_id)
-
-        if not has_score:
-            if eq_id == local_id:
-                cur_loc += pts
-            else:
-                cur_vis += pts
+        eq_id = j_info["equipo_id"] if jid_raw else hint
 
         prev_loc, prev_vis = cur_loc, cur_vis
 
@@ -871,20 +1186,65 @@ def procesar_jugadas_anotacion(sb: Client, base_v2, id_disp, key, partido_id_api
             "puntos_sumados": pts,
             "marcador_local": cur_loc,
             "marcador_visitante": cur_vis,
-            "periodo": _to_int(low.get("periodo") or low.get("cuarto") or 1, 1),
+            "periodo": _periodo_jugada(low),
         })
 
-    sb.table("partidos_jugadas").delete().eq("partido_id", partido_id_db).execute()
+    if not filas_jugadas:
+        return 0
+
+    filas_jugadas.reverse()
+    marc_loc = 0
+    marc_vis = 0
+    for idx, fila in enumerate(filas_jugadas, start=1):
+        if fila["equipo_id"] == local_id:
+            marc_loc += fila["puntos_sumados"]
+        elif fila["equipo_id"] == visit_id:
+            marc_vis += fila["puntos_sumados"]
+        fila["orden"] = idx
+        fila["id"] = _jugada_row_id(partido_id_db, idx)
+        fila["marcador_local"] = marc_loc
+        fila["marcador_visitante"] = marc_vis
+
+    if not _debug_jugada_impresa[0]:
+        _debug_jugada_impresa[0] = True
+        muestra = [f"#{f['orden']} +{f['puntos_sumados']} {f['jugador_nombre']} ({f['marcador_local']}-{f['marcador_visitante']})" for f in filas_jugadas[:3]]
+        print(f"   🔍 [PRIMERAS 3 JUGADAS GUARDADAS]: {' | '.join(muestra)}")
+
+    # Evitar escribir en Supabase si la cantidad de jugadas no cambió desde la última vuelta
+    firma_jug = (len(filas_jugadas), marc_loc, marc_vis)
+    if _jugadas_count_cache.get(partido_id_db) == firma_jug:
+        return 0
+
+    existentes_res = _sb_retry(
+        lambda: sb.table("partidos_jugadas").select("id", count="exact").eq("partido_id", partido_id_db).execute()
+    )
+    if (existentes_res.count or 0) == len(filas_jugadas):
+        _jugadas_count_cache[partido_id_db] = firma_jug
+        return 0
+
+    _sb_retry(lambda: sb.table("partidos_jugadas").delete().eq("partido_id", partido_id_db).execute())
     for i in range(0, len(filas_jugadas), 500):
-        sb.table("partidos_jugadas").upsert(filas_jugadas[i:i + 500]).execute()
+        chunk = filas_jugadas[i:i + 500]
+        _sb_retry(lambda c=chunk: sb.table("partidos_jugadas").upsert(c).execute())
+
+    _jugadas_count_cache[partido_id_db] = firma_jug
     return len(filas_jugadas)
 
 
-def _buscar_partido_existente(id_api: str, jornada_num: int, loc_id: str, vis_id: str, pts_loc: int, pts_vis: int, partidos_db_map: dict):
+def _buscar_partido_existente(id_api: str, jornada_num: int, loc_id: str, vis_id: str, pts_loc: int, pts_vis: int, partidos_db_map: dict, loc_nombre: str = "", vis_nombre: str = "", equipos_por_id: dict | None = None):
     if id_api in partidos_db_map:
         return partidos_db_map[id_api]
     for prow in partidos_db_map.values():
-        if str(prow.get("local_id") or "") == loc_id and str(prow.get("visitante_id") or "") == vis_id:
+        p_loc_id = str(prow.get("local_id") or "")
+        p_vis_id = str(prow.get("visitante_id") or "")
+        mismo_cruce_id = (p_loc_id == loc_id and p_vis_id == vis_id)
+        mismo_cruce_nom = False
+        if not mismo_cruce_id and equipos_por_id and loc_nombre and vis_nombre:
+            p_loc_nom = equipos_por_id.get(p_loc_id, p_loc_id)
+            p_vis_nom = equipos_por_id.get(p_vis_id, p_vis_id)
+            mismo_cruce_nom = equipos_coinciden(loc_nombre, p_loc_nom) and equipos_coinciden(vis_nombre, p_vis_nom)
+
+        if mismo_cruce_id or mismo_cruce_nom:
             if _to_int(prow.get("jornada"), 0) == jornada_num:
                 return prow
             if pts_loc > 0 and pts_vis > 0 and _to_int(prow.get("puntos_local"), -1) == pts_loc and _to_int(prow.get("puntos_visitante"), -1) == pts_vis:
@@ -940,18 +1300,45 @@ def _detectar_estado_y_cuarto(est_meta: str, datos: dict | None, pts_loc: int, p
     return "programado"
 
 
-def guardar_partido_en_supabase(sb: Client, base_v2, id_disp, key, p_meta, jornada_num, equipos_db, partidos_db_map, stats_por_partido, forzar=False):
-    if es_equipo_b(p_meta):
-        return
+def _reloj_partido(datos):
+    if not isinstance(datos, dict):
+        return None
+    for b in (datos, datos.get("partido") or {}, datos.get("estadisticas") or {}):
+        if isinstance(b, dict):
+            low = {k.lower(): v for k, v in b.items()}
+            for k in ("reloj", "cronometro", "tiempojuego", "tiempo_juego", "tiemporestante", "tiempo_restante", "minuto"):
+                t = str(low.get(k) or "").strip()
+                if re.match(r"^\d{1,2}:\d{2}$", t):
+                    return t
+    mejor = None
+    for j in _buscar_jugadas(datos):
+        low = {k.lower(): v for k, v in j.items()}
+        seg = _parse_segundos_restantes(low)
+        if seg is None:
+            continue
+        c = (_periodo_jugada(low), -seg)
+        if mejor is None or c > mejor:
+            mejor = c
+    if mejor is None:
+        return None
+    m, sg = divmod(int(-mejor[1]), 60)
+    return f"{m:02d}:{sg:02d}"
 
+
+def guardar_partido_en_supabase(
+    sb: Client, base_v2, id_disp, key, p_meta, jornada_num,
+    equipos_torneo, partidos_db_map, stats_por_partido,
+    torneo_slug="superliga", prefijo_id="", forzar=False
+):
     id_partido_api = limpiar_id(p_meta.get("IdPartido"))
     if not id_partido_api:
         return
 
+    equipos_por_id = {str(e["id"]): str(e.get("nombre") or e["id"]) for e in equipos_torneo}
     loc_nombre = str(p_meta.get("NombreEquipoLocal") or "").strip()
     vis_nombre = str(p_meta.get("NombreEquipoVisitante") or "").strip()
-    loc_id = _resolver_equipo_id(loc_nombre, str(p_meta.get("IdEquipoLocal") or ""), equipos_db)
-    vis_id = _resolver_equipo_id(vis_nombre, str(p_meta.get("IdEquipoVisitante") or ""), equipos_db)
+    loc_id = _resolver_equipo_id(loc_nombre, str(p_meta.get("IdEquipoLocal") or ""), equipos_torneo, prefijo_id)
+    vis_id = _resolver_equipo_id(vis_nombre, str(p_meta.get("IdEquipoVisitante") or ""), equipos_torneo, prefijo_id)
 
     res = p_meta.get("Resultados") if isinstance(p_meta.get("Resultados"), dict) else {}
     pts_loc = _to_int(res.get("ResultadoLocal"), 0)
@@ -959,7 +1346,10 @@ def guardar_partido_en_supabase(sb: Client, base_v2, id_disp, key, p_meta, jorna
     est_raw = str(p_meta.get("Estado") or "").strip()
     hora_meta = str(p_meta.get("Hora") or "").strip()
 
-    ya_en_db = _buscar_partido_existente(id_partido_api, jornada_num, loc_id, vis_id, pts_loc, pts_vis, partidos_db_map)
+    ya_en_db = _buscar_partido_existente(
+        id_partido_api, jornada_num, loc_id, vis_id, pts_loc, pts_vis,
+        partidos_db_map, loc_nombre, vis_nombre, equipos_por_id
+    )
     partido_existe = ya_en_db is not None
     id_partido_db = str(ya_en_db["id"]) if partido_existe else id_partido_api
     estado_previo = str(ya_en_db.get("estado") or "").lower() if partido_existe else ""
@@ -974,10 +1364,12 @@ def guardar_partido_en_supabase(sb: Client, base_v2, id_disp, key, p_meta, jorna
     necesita_jugadas = forzar or esta_en_curso_previo or not partido_existe or not ya_en_db.get("_jugadas_completas")
 
     if partido_existe and estado_previo == "terminado" and not necesita_stats_nuevos and not necesita_fix_minutos and not necesita_jugadas:
-        print(f"   ⏭️  [J{jornada_num}] {loc_nombre} vs {vis_nombre} -> Ya agregado")
+        print(f"   ⏭️  [{torneo_slug.upper()} J{jornada_num}] {loc_nombre} vs {vis_nombre} -> Ya agregado")
         return
 
     datos = probar_variantes(base_v2, id_disp, key, id_partido_api)
+    if not datos:
+        print(f"   ⚠️  [{torneo_slug.upper()} J{jornada_num}] {loc_nombre} vs {vis_nombre}: la API no devolvió datos para id={id_partido_api}")
 
     hora_acta = ""
     fecha_acta = ""
@@ -987,8 +1379,8 @@ def guardar_partido_en_supabase(sb: Client, base_v2, id_disp, key, p_meta, jorna
         est_info = datos.get("estadisticas") or {}
         loc_nombre = loc_nombre or str(part_info.get("local") or est_info.get("equipolocal") or "").strip()
         vis_nombre = vis_nombre or str(part_info.get("visitante") or est_info.get("equipovisitante") or "").strip()
-        loc_id = _resolver_equipo_id(loc_nombre, str(part_info.get("idlocal") or loc_id), equipos_db)
-        vis_id = _resolver_equipo_id(vis_nombre, str(part_info.get("idvisitante") or vis_id), equipos_db)
+        loc_id = _resolver_equipo_id(loc_nombre, str(part_info.get("idlocal") or ""), equipos_torneo, prefijo_id)
+        vis_id = _resolver_equipo_id(vis_nombre, str(part_info.get("idvisitante") or ""), equipos_torneo, prefijo_id)
 
         hora_acta = _extraer_hora_de_dict(part_info) or _extraer_hora_de_dict(est_info) or _extraer_hora_de_dict(datos)
         fecha_acta = str(
@@ -1004,11 +1396,16 @@ def guardar_partido_en_supabase(sb: Client, base_v2, id_disp, key, p_meta, jorna
                 pts_vis = _to_int(part_info.get(k_pv) or est_info.get(k_pv), pts_vis)
 
     for eid, enom in ((loc_id, loc_nombre), (vis_id, vis_nombre)):
-        if eid and not any(str(e["id"]) == eid for e in equipos_db):
+        if eid and not any(str(e["id"]) == eid for e in equipos_torneo):
             abrev = "".join(w[0] for w in normalizar(enom).split()[:3]) or eid[:3].upper()
-            nuevo_eq = {"id": eid, "nombre": enom or eid, "abreviacion": abrev}
-            sb.table("equipos").upsert(nuevo_eq).execute()
-            equipos_db.append(nuevo_eq)
+            nuevo_eq = {
+                "id": eid,
+                "nombre": enom or eid,
+                "abreviacion": abrev,
+                "torneo": torneo_slug,
+            }
+            _sb_retry(lambda eq=nuevo_eq: sb.table("equipos").upsert(eq).execute())
+            equipos_torneo.append(nuevo_eq)
 
     jugadores_upserts = {}
     stats_upserts = []
@@ -1088,57 +1485,89 @@ def guardar_partido_en_supabase(sb: Client, base_v2, id_disp, key, p_meta, jorna
                 st_dict["pfsy"] = calcular_pfsy(st_dict)
                 stats_upserts.append(st_dict)
 
-    if pts_loc == 0 and suma_pts_loc > 0:
-        pts_loc = suma_pts_loc
-    if pts_vis == 0 and suma_pts_vis > 0:
-        pts_vis = suma_pts_vis
+    pts_loc = max(pts_loc, suma_pts_loc)
+    pts_vis = max(pts_vis, suma_pts_vis)
+
+    # Descargar jugadas en vivo antes de calcular cuarto y reloj
+    if datos and (necesita_jugadas or esta_en_curso_previo or pts_loc > 0 or pts_vis > 0):
+        jugadas_live = _obtener_todas_las_jugadas_api(base_v2, id_disp, key, id_partido_api, datos)
+        if jugadas_live:
+            datos["_jugadas_live"] = jugadas_live
 
     estado_db = _detectar_estado_y_cuarto(est_raw, datos, pts_loc, pts_vis, bool(stats_upserts))
     es_en_curso = estado_db.startswith("en_curso")
     fecha_iso = _parse_fecha_iso(fecha_acta or p_meta.get("Fecha"), hora_acta or hora_meta)
 
+    cuarto_val = int(estado_db.rsplit("_", 1)[-1]) if es_en_curso and estado_db[-1].isdigit() else None
+    minuto_val = _reloj_partido(datos) if es_en_curso else None
+
     partido_row = {
-        "id": id_partido_db, "jornada": jornada_num, "local_id": loc_id, "visitante_id": vis_id,
-        "puntos_local": pts_loc, "puntos_visitante": pts_vis, "estado": estado_db, "fecha": fecha_iso,
+        "id": id_partido_db,
+        "jornada": jornada_num,
+        "local_id": loc_id,
+        "visitante_id": vis_id,
+        "puntos_local": pts_loc,
+        "puntos_visitante": pts_vis,
+        "estado": estado_db,
+        "fecha": fecha_iso,
+        "torneo": torneo_slug,
+        "cuarto": cuarto_val,
+        "minuto": minuto_val,
     }
 
     if not partido_existe:
-        sb.table("partidos").insert(partido_row).execute()
+        _sb_retry(lambda: sb.table("partidos").insert(partido_row).execute())
     elif estado_previo != "terminado":
-        sb.table("partidos").update({
-            "puntos_local": pts_loc,
-            "puntos_visitante": pts_vis,
-            "estado": estado_db,
-        }).eq("id", id_partido_db).execute()
+        cambio_partido = (
+            _to_int(ya_en_db.get("puntos_local"), -1) != pts_loc
+            or _to_int(ya_en_db.get("puntos_visitante"), -1) != pts_vis
+            or str(ya_en_db.get("estado") or "") != estado_db
+            or ya_en_db.get("cuarto") != cuarto_val
+            or ya_en_db.get("minuto") != minuto_val
+        )
+        if cambio_partido:
+            _sb_retry(lambda: sb.table("partidos").update({
+                "puntos_local": pts_loc,
+                "puntos_visitante": pts_vis,
+                "estado": estado_db,
+                "torneo": torneo_slug,
+                "minuto": minuto_val,
+                "cuarto": cuarto_val,
+            }).eq("id", id_partido_db).execute())
 
     if datos and not stats_upserts:
-        print(f"   ⚠️  [J{jornada_num}] {loc_nombre} vs {vis_nombre}: acta sin jugadores reconocidos. Claves: {list(datos.keys())[:15]}")
+        print(f"   ⚠️  [{torneo_slug.upper()} J{jornada_num}] {loc_nombre} vs {vis_nombre}: acta sin jugadores reconocidos. Claves: {list(datos.keys())[:15]}")
 
     if not datos or not stats_upserts:
         partido_row["_jugadas_completas"] = False
         partidos_db_map[id_partido_db] = partido_row
         if not partido_existe:
-            print(f"   📅 [J{jornada_num}] {loc_nombre} vs {vis_nombre} ({fecha_iso[:16]}) -> '{estado_db}'")
+            print(f"   📅 [{torneo_slug.upper()} J{jornada_num}] {loc_nombre} vs {vis_nombre} ({fecha_iso[:16]}) -> '{estado_db}'")
+        elif es_en_curso and tiene_stats_en_db:
+            print(f"   🔴 [{torneo_slug.upper()} J{jornada_num}] {loc_nombre} {pts_loc}-{pts_vis} {vis_nombre} -> '{estado_db}' ({len(filas_existentes_db)} stats en DB, sin actualizar)")
         elif es_en_curso:
-            print(f"   🔴 [J{jornada_num}] {loc_nombre} {pts_loc}-{pts_vis} {vis_nombre} -> '{estado_db}'")
+            print(f"   🔴 [{torneo_slug.upper()} J{jornada_num}] {loc_nombre} {pts_loc}-{pts_vis} {vis_nombre} -> '{estado_db}'")
         else:
-            print(f"   ⏭️  [J{jornada_num}] {loc_nombre} vs {vis_nombre} -> Sin acta finalizada aún")
+            print(f"   ⏭️  [{torneo_slug.upper()} J{jornada_num}] {loc_nombre} vs {vis_nombre} -> Sin acta finalizada aún")
         return
 
     acciones_hechas = []
 
     if necesita_stats_nuevos or es_en_curso or esta_en_curso_previo:
         try:
-            nuevos = list(jugadores_upserts.values())
-            if nuevos:
-                sb.table("jugadores").upsert(nuevos).execute()
-                _EXISTENTES.update(v["id"] for v in nuevos)
-            if necesita_stats_nuevos:
-                sb.table("jugadores_jornadas").insert(stats_upserts).execute()
-            else:
-                sb.table("jugadores_jornadas").upsert(stats_upserts).execute()
-            stats_por_partido[id_partido_db] = stats_upserts
-            acciones_hechas.append(f"{len(stats_upserts)} stats")
+            hash_actual = hashlib.md5(json.dumps(stats_upserts, sort_keys=True).encode("utf-8")).hexdigest()
+            if necesita_stats_nuevos or _ultimo_hash_stats.get(id_partido_db) != hash_actual:
+                nuevos = list(jugadores_upserts.values())
+                if nuevos:
+                    _sb_retry(lambda: sb.table("jugadores").upsert(nuevos).execute())
+                    _EXISTENTES.update(v["id"] for v in nuevos)
+                if necesita_stats_nuevos:
+                    _sb_retry(lambda: sb.table("jugadores_jornadas").insert(stats_upserts).execute())
+                else:
+                    _sb_retry(lambda: sb.table("jugadores_jornadas").upsert(stats_upserts).execute())
+                _ultimo_hash_stats[id_partido_db] = hash_actual
+                stats_por_partido[id_partido_db] = stats_upserts
+                acciones_hechas.append(f"{len(stats_upserts)} stats")
         except Exception as e:
             print(f"   ❌ Error guardando jugadores/stats: {e}")
             return
@@ -1164,9 +1593,9 @@ def guardar_partido_en_supabase(sb: Client, base_v2, id_disp, key, p_meta, jorna
                             break
 
                 if match_st and match_st["tiempo_jugado"] != "00:00":
-                    sb.table("jugadores_jornadas").update({
-                        "tiempo_jugado": match_st["tiempo_jugado"]
-                    }).eq("id", db_row_id).execute()
+                    _sb_retry(lambda rid=db_row_id, tj=match_st["tiempo_jugado"]: sb.table("jugadores_jornadas").update({
+                        "tiempo_jugado": tj
+                    }).eq("id", rid).execute())
                     db_row["tiempo_jugado"] = match_st["tiempo_jugado"]
                     actualizados_min += 1
 
@@ -1193,124 +1622,41 @@ def guardar_partido_en_supabase(sb: Client, base_v2, id_disp, key, p_meta, jorna
     partidos_db_map[id_partido_db] = partido_row
 
     etiqueta_estado = "🔴 EN CURSO" if es_en_curso else "✔️  Agregado"
+    reloj_txt = f" [{cuarto_val}C {minuto_val}]" if (es_en_curso and (cuarto_val or minuto_val)) else ""
     if not partido_existe or es_en_curso:
         detalle = " + ".join(acciones_hechas) if acciones_hechas else "sin cambios"
-        print(f"   {etiqueta_estado} [J{jornada_num}] {loc_nombre} {pts_loc}-{pts_vis} {vis_nombre} -> '{estado_db}' ({detalle})")
+        print(f"   {etiqueta_estado} [{torneo_slug.upper()} J{jornada_num}] {loc_nombre} {pts_loc}-{pts_vis} {vis_nombre} -> '{estado_db}'{reloj_txt} ({detalle})")
     elif acciones_hechas:
-        print(f"   🔧 [J{jornada_num}] {loc_nombre} {pts_loc}-{pts_vis} {vis_nombre} -> '{estado_db}' ({' + '.join(acciones_hechas)})")
+        print(f"   🔧 [{torneo_slug.upper()} J{jornada_num}] {loc_nombre} {pts_loc}-{pts_vis} {vis_nombre} -> '{estado_db}' ({' + '.join(acciones_hechas)})")
     else:
-        print(f"   ⏭️  [J{jornada_num}] {loc_nombre} {pts_loc}-{pts_vis} {vis_nombre} -> Ya agregado")
+        print(f"   ⏭️  [{torneo_slug.upper()} J{jornada_num}] {loc_nombre} {pts_loc}-{pts_vis} {vis_nombre} -> Ya agregado")
 
 
 # ==============================================================================
-# MODO EN VIVO (CONSULTA SUPABASE CADA 30S SOLO PARA PARTIDOS EN CURSO)
+# LECTURA DE CRUCES EMBEBIDOS POR TORNEO
 # ==============================================================================
-def _partidos_activos_en_supabase(sb: Client) -> list:
-    """Devuelve partidos de Supabase con estado 'en_curso*' o 'programado' cuya hora ya comenzó."""
-    rows = _leer_todo(sb, "partidos")
-    tz_ar = timezone(timedelta(hours=-3))
-    ahora = datetime.now(tz_ar)
-    activos = []
+def _expandir_abrev(nombre: str, mapa_abrev: dict) -> str:
+    clave = normalizar(nombre)
+    if clave in mapa_abrev:
+        return mapa_abrev[clave]
 
-    for r in rows:
-        est = str(r.get("estado") or "").lower().strip()
-        if est == "terminado":
-            continue
-        if est.startswith("en_curso") or est.startswith("en curso"):
-            activos.append(r)
-            continue
-        if est == "programado":
-            f_str = str(r.get("fecha") or "").strip()
-            if f_str:
-                try:
-                    dt_partido = datetime.fromisoformat(f_str.replace("Z", "+00:00"))
-                    if dt_partido.tzinfo is None:
-                        dt_partido = dt_partido.replace(tzinfo=tz_ar)
-                    # Ventana: desde 10 min antes hasta 3 horas después de la hora programada
-                    if dt_partido - timedelta(minutes=10) <= ahora <= dt_partido + timedelta(hours=3):
-                        activos.append(r)
-                except Exception:
-                    pass
-    return activos
+    m = re.match(r"^([A-Z0-9]+)\s+B$", clave)
+    if m and m.group(1) in mapa_abrev:
+        base_nom = mapa_abrev[m.group(1)]
+        return base_nom if _tiene_marcador_b(base_nom) else f"{base_nom} b"
+
+    return nombre
 
 
-def sincronizar_en_vivo(sb: Client, esperar_si_vacio: bool = False):
-    equipos_db = _leer_todo(sb, "equipos")
-    equipos_por_id = {str(e["id"]): str(e.get("nombre") or e["id"]) for e in equipos_db}
-    _construir_indice_jugadores(_leer_todo(sb, "jugadores", "id,nombre,apellido,equipo_id"))
-    id_disp, key, base_v2 = acceso()
+def _extraer_cruces_torneo(fuente: dict, equipos_torneo: list | None = None) -> list:
+    mapa_abrev = {normalizar(k): v for k, v in ABREVIACIONES_EQUIPOS.items()}
+    for eq in (equipos_torneo or []):
+        ab = normalizar(str(eq.get("abreviacion") or ""))
+        nom = str(eq.get("nombre") or "").strip()
+        if ab and nom:
+            mapa_abrev[ab] = nom
 
-    print(f"📡 Modo EN VIVO activo (chequeando Supabase cada {INTERVALO_VIVO_SEG}s)...")
-
-    while True:
-        activos = _partidos_activos_en_supabase(sb)
-        hora_log = datetime.now().strftime("%H:%M:%S")
-
-        if not activos:
-            if not esperar_si_vacio:
-                print(f"[{hora_log}] ⏹️  No hay partidos en curso en Supabase. Finalizando modo en vivo.")
-                break
-            print(f"[{hora_log}] 💤 Sin partidos en curso en Supabase. Reintentando en {INTERVALO_VIVO_SEG}s...")
-            time.sleep(INTERVALO_VIVO_SEG)
-            continue
-
-        print(f"\n[{hora_log}] 🔴 {len(activos)} partido(s) en seguimiento:")
-        ids_activos = [str(p["id"]) for p in activos]
-
-        stats_rows = sb.table("jugadores_jornadas").select(
-            "id,partido_id,jugador_id,dorsal,puntos,tiempo_jugado"
-        ).in_("partido_id", ids_activos).execute().data or []
-
-        stats_por_partido = {}
-        for r in stats_rows:
-            pid = str(r.get("partido_id") or "")
-            if pid:
-                stats_por_partido.setdefault(pid, []).append(r)
-
-        partidos_db_map = {}
-        for p in activos:
-            pid = str(p["id"])
-            p["_jugadas_completas"] = False
-            partidos_db_map[pid] = p
-
-        for p in activos:
-            pid = str(p["id"])
-            jor = _to_int(p.get("jornada"), 1)
-            loc_id = str(p.get("local_id") or "")
-            vis_id = str(p.get("visitante_id") or "")
-            loc_nom = equipos_por_id.get(loc_id, loc_id)
-            vis_nom = equipos_por_id.get(vis_id, vis_id)
-
-            p_meta = {
-                "IdPartido": pid,
-                "IdEquipoLocal": loc_id,
-                "IdEquipoVisitante": vis_id,
-                "NombreEquipoLocal": loc_nom,
-                "NombreEquipoVisitante": vis_nom,
-                "Estado": str(p.get("estado") or ""),
-                "Fecha": str(p.get("fecha") or ""),
-                "Resultados": {
-                    "ResultadoLocal": _to_int(p.get("puntos_local"), 0),
-                    "ResultadoVisitante": _to_int(p.get("puntos_visitante"), 0),
-                },
-            }
-
-            guardar_partido_en_supabase(
-                sb=sb, base_v2=base_v2, id_disp=id_disp, key=key,
-                p_meta=p_meta, jornada_num=jor,
-                equipos_db=equipos_db, partidos_db_map=partidos_db_map,
-                stats_por_partido=stats_por_partido, forzar=True,
-            )
-            time.sleep(0.25)
-
-        time.sleep(INTERVALO_VIVO_SEG)
-
-
-# ==============================================================================
-# FLUJO PRINCIPAL
-# ==============================================================================
-def _extraer_cruces_embebidos() -> list:
-    mapa = JORNADAS_DATA.get("jornadas") if isinstance(JORNADAS_DATA.get("jornadas"), dict) else JORNADAS_DATA
+    mapa = fuente.get("jornadas") if isinstance(fuente.get("jornadas"), dict) else fuente
     cruces = []
     for jor_key in sorted(mapa.keys(), key=lambda x: int(re.sub(r"\D", "", str(x)) or 0)):
         jor_num = int(re.sub(r"\D", "", str(jor_key)) or 1)
@@ -1323,10 +1669,11 @@ def _extraer_cruces_embebidos() -> list:
                 sin_fecha = re.sub(r"\s*-\s*\d{1,4}[/-]\d{1,2}[/-]\d{1,4}$", "", entry).strip()
                 partes = re.split(r"\s+vs\.?\s+", sin_fecha, flags=re.IGNORECASE)
                 if len(partes) == 2:
-                    loc, vis = partes[0].strip(), partes[1].strip()
+                    loc = _expandir_abrev(partes[0].strip(), mapa_abrev)
+                    vis = _expandir_abrev(partes[1].strip(), mapa_abrev)
             elif isinstance(entry, dict):
-                loc = str(entry.get("local") or "").strip()
-                vis = str(entry.get("visitante") or "").strip()
+                loc = _expandir_abrev(str(entry.get("local") or "").strip(), mapa_abrev)
+                vis = _expandir_abrev(str(entry.get("visitante") or "").strip(), mapa_abrev)
                 pid = entry.get("id_partido") or entry.get("IdPartido")
             if loc and vis:
                 cruces.append({"jornada": jor_num, "local": loc, "visitante": vis, "id_partido": pid})
@@ -1342,42 +1689,195 @@ def _extraer_cruces_embebidos() -> list:
     return sorted(cruces, key=lambda x: x["jornada"])
 
 
-def main():
-    torneo = "ARBB MAYORES MASCULINO 2026"
-    forzar = "--forzar" in sys.argv
-    modo_vivo = "--vivo" in sys.argv
-    esperar = "--esperar" in sys.argv
-    args = [a for a in sys.argv[1:] if a not in ("--forzar", "--vivo", "--esperar")]
+# ==============================================================================
+# MODO EN VIVO (CONSULTA SUPABASE CADA 30S SOLO PARA PARTIDOS EN CURSO)
+# ==============================================================================
+def _partidos_activos_en_supabase(sb: Client, filtro_liga: str | None = None) -> list:
+    def _query():
+        q = sb.table("partidos").select("*").ilike("estado", "en_curso%")
+        if filtro_liga:
+            q = q.eq("torneo", filtro_liga)
+        return q.execute().data or []
 
-    if "--torneo" in args:
-        idx = args.index("--torneo")
-        if idx + 1 < len(args):
-            torneo = args[idx + 1]
-            args = args[:idx] + args[idx + 2:]
+    return _sb_retry(_query)
 
-    sb = get_supabase()
 
-    if modo_vivo:
-        sincronizar_en_vivo(sb, esperar_si_vacio=esperar)
+def _resolver_id_api(p: dict, jor: int, fixture_api: list, equipos_por_id: dict, cruces: list):
+    pid = str(p["id"])
+    if any(x["IdPartido"] == pid for x in fixture_api):
+        return pid
+
+    loc = equipos_por_id.get(str(p.get("local_id") or ""), "")
+    vis = equipos_por_id.get(str(p.get("visitante_id") or ""), "")
+
+    cands = [
+        x for x in fixture_api
+        if equipos_coinciden(loc, x["NombreEquipoLocal"])
+        and equipos_coinciden(vis, x["NombreEquipoVisitante"])
+    ]
+    if not cands:
+        return None
+    cands.sort(key=_fecha_orden)
+
+    occ = 0
+    for c in cruces:
+        if c["jornada"] == jor and equipos_coinciden(loc, c["local"]) and equipos_coinciden(vis, c["visitante"]):
+            occ = c.get("ocurrencia", 0)
+            break
+    return cands[occ]["IdPartido"] if occ < len(cands) else None
+
+
+def sincronizar_en_vivo(sb: Client, esperar_si_vacio: bool = False, filtro_liga: str | None = None):
+    todos_equipos_db = _leer_todo(sb, "equipos")
+    equipos_por_torneo = {}
+    equipos_por_id = {}
+    for e in todos_equipos_db:
+        tor = str(e.get("torneo") or "superliga").strip()
+        equipos_por_torneo.setdefault(tor, []).append(e)
+        equipos_por_id[str(e["id"])] = str(e.get("nombre") or e["id"])
+
+    _construir_indice_jugadores(_leer_todo(sb, "jugadores", "id,nombre,apellido,equipo_id"))
+    id_disp, key, base_v2 = acceso()
+
+    fixtures_cache = {}
+    cruces_cache = {}
+    cache_id_api = {}
+
+    ligas_a_cargar = [filtro_liga] if filtro_liga else list(TORNEOS_CONFIG.keys())
+    for slug in ligas_a_cargar:
+        cfg = TORNEOS_CONFIG[slug]
+        print(f"🔎 Cargando fixture de {slug.upper()}...")
+        fx = _obtener_fixture_por_categoria(base_v2, id_disp, key, cfg["nombre_api"])
+        if not fx and equipos_por_torneo.get(slug):
+            fx = _obtener_fixture_por_equipos(base_v2, id_disp, key, equipos_por_torneo[slug])
+        fixtures_cache[slug] = fx
+        cruces_cache[slug] = _extraer_cruces_torneo(cfg["jornadas_data"], equipos_por_torneo.get(slug, []))
+        print(f"   📦 {slug.upper()}: {len(fx)} partidos en API")
+
+    print(f"📡 Modo EN VIVO activo (chequeando Supabase cada {INTERVALO_VIVO_SEG}s)...")
+
+    while True:
+        try:
+            activos = _partidos_activos_en_supabase(sb, filtro_liga)
+            hora_log = datetime.now().strftime("%H:%M:%S")
+
+            if not activos:
+                if not esperar_si_vacio:
+                    print(f"[{hora_log}] ⏹️  No hay partidos en curso en Supabase. Finalizando modo en vivo.")
+                    break
+                print(f"[{hora_log}] 💤 Sin partidos en curso en Supabase. Reintentando en {INTERVALO_VIVO_SEG}s...")
+                time.sleep(INTERVALO_VIVO_SEG)
+                continue
+
+            print(f"\n[{hora_log}] 🔴 {len(activos)} partido(s) en seguimiento:")
+            partidos_ids_activos = [str(p["id"]) for p in activos]
+
+            stats_rows = _sb_retry(
+                lambda: sb.table("jugadores_jornadas").select(
+                    "id,partido_id,jugador_id,jornada,dorsal,puntos,tiempo_jugado"
+                ).in_("partido_id", partidos_ids_activos).execute().data or []
+            )
+
+            stats_por_partido = {}
+            for r in stats_rows:
+                pid = str(r.get("partido_id") or "")
+                if pid:
+                    stats_por_partido.setdefault(pid, []).append(r)
+
+            partidos_db_map = {}
+            for p in activos:
+                pid = str(p["id"])
+                p["_jugadas_completas"] = False
+                partidos_db_map[pid] = p
+
+            for p in activos:
+                pid = str(p["id"])
+                tor_slug = str(p.get("torneo") or "superliga").strip()
+                cfg = TORNEOS_CONFIG.get(tor_slug, TORNEOS_CONFIG["superliga"])
+                jor = _to_int(p.get("jornada"), 1)
+                loc_id = str(p.get("local_id") or "")
+                vis_id = str(p.get("visitante_id") or "")
+                loc_nom = equipos_por_id.get(loc_id, loc_id)
+                vis_nom = equipos_por_id.get(vis_id, vis_id)
+
+                if pid not in cache_id_api:
+                    fx = fixtures_cache.get(tor_slug, [])
+                    cr = cruces_cache.get(tor_slug, [])
+                    cache_id_api[pid] = _resolver_id_api(p, jor, fx, equipos_por_id, cr) or pid
+                    if cache_id_api[pid] != pid:
+                        print(f"   🔗 [{tor_slug.upper()} J{jor}] {loc_nom} vs {vis_nom}: id Supabase {pid} -> id API {cache_id_api[pid]}")
+                id_api = cache_id_api[pid]
+
+                p_meta = {
+                    "IdPartido": id_api,
+                    "IdEquipoLocal": loc_id,
+                    "IdEquipoVisitante": vis_id,
+                    "NombreEquipoLocal": loc_nom,
+                    "NombreEquipoVisitante": vis_nom,
+                    "Estado": str(p.get("estado") or ""),
+                    "Fecha": str(p.get("fecha") or ""),
+                    "Resultados": {
+                        "ResultadoLocal": _to_int(p.get("puntos_local"), 0),
+                        "ResultadoVisitante": _to_int(p.get("puntos_visitante"), 0),
+                    },
+                }
+
+                guardar_partido_en_supabase(
+                    sb=sb, base_v2=base_v2, id_disp=id_disp, key=key,
+                    p_meta=p_meta, jornada_num=jor,
+                    equipos_torneo=equipos_por_torneo.setdefault(tor_slug, []),
+                    partidos_db_map=partidos_db_map,
+                    stats_por_partido=stats_por_partido,
+                    torneo_slug=tor_slug,
+                    prefijo_id=cfg["prefijo_id"],
+                    forzar=False,
+                )
+                time.sleep(0.35)
+
+            time.sleep(INTERVALO_VIVO_SEG)
+
+        except KeyboardInterrupt:
+            print("\n🛑 Modo en vivo detenido por el usuario.")
+            break
+        except Exception as e:
+            hora_log = datetime.now().strftime("%H:%M:%S")
+            print(f"[{hora_log}] ⚠️ Error temporal ({type(e).__name__}). Reintentando en {INTERVALO_VIVO_SEG}s...")
+            time.sleep(INTERVALO_VIVO_SEG)
+
+
+# ==============================================================================
+# FLUJO PRINCIPAL POR TORNEO
+# ==============================================================================
+def sincronizar_torneo_completo(sb: Client, base_v2, id_disp, key, torneo_slug: str, forzar: bool = False):
+    cfg = TORNEOS_CONFIG[torneo_slug]
+    nombre_api = cfg["nombre_api"]
+    prefijo_id = cfg["prefijo_id"]
+
+    print(f"\n{'='*60}")
+    print(f"🏀 SINCRONIZANDO TORNEO: {torneo_slug.upper()} ({nombre_api})")
+    print(f"{'='*60}")
+
+    equipos_torneo = _leer_todo(sb, "equipos", "*", eq_col="torneo", eq_val=torneo_slug)
+    cruces = _extraer_cruces_torneo(cfg["jornadas_data"], equipos_torneo)
+    if not cruces:
+        print(f"⚠️ No hay cruces cargados en JORNADAS_{torneo_slug.upper()}.")
         return
 
-    equipos_db = _leer_todo(sb, "equipos")
-    _construir_indice_jugadores(_leer_todo(sb, "jugadores", "id,nombre,apellido,equipo_id"))
-    partidos_db_rows = _leer_todo(sb, "partidos")
+    partidos_db_rows = _leer_todo(sb, "partidos", "*", eq_col="torneo", eq_val=torneo_slug)
     partidos_db_map = {str(r["id"]): r for r in partidos_db_rows}
 
     stats_rows = _leer_todo(sb, "jugadores_jornadas", "id,partido_id,jugador_id,dorsal,puntos,tiempo_jugado")
     stats_por_partido = {}
     for r in stats_rows:
         pid = str(r.get("partido_id") or "")
-        if pid:
+        if pid in partidos_db_map:
             stats_por_partido.setdefault(pid, []).append(r)
 
     jugadas_rows = _leer_todo(sb, "partidos_jugadas", "id,partido_id,puntos_sumados")
     jugadas_por_partido = {}
     for r in jugadas_rows:
         pid = str(r.get("partido_id") or "")
-        if not pid:
+        if pid not in partidos_db_map:
             continue
         info = jugadas_por_partido.setdefault(pid, {"count": 0, "pts": 0, "ids": set()})
         info["count"] += 1
@@ -1394,24 +1894,13 @@ def main():
             and (total_pts_partido == 0 or jinfo["pts"] >= total_pts_partido * 0.90)
         )
 
-    id_disp, key, base_v2 = acceso()
-
-    if args and args[0].isdigit():
-        guardar_partido_en_supabase(sb, base_v2, id_disp, key, {"IdPartido": args[0]}, 1,
-                                    equipos_db, partidos_db_map, stats_por_partido, forzar=True)
-        return
-
-    cruces = _extraer_cruces_embebidos()
-    if not cruces:
-        sys.exit("⚠️ JORNADAS_DATA está vacío.")
-
-    print(f"📋 Cruces en JORNADAS_DATA: {len(cruces)} | Partidos en Supabase: {len(partidos_db_map)} (con stats: {len(stats_por_partido)})")
-    fixture_api = _obtener_fixture_por_categoria(base_v2, id_disp, key, torneo)
-    if not fixture_api:
-        fixture_api = _obtener_fixture_por_equipos(base_v2, id_disp, key, equipos_db)
+    print(f"📋 Cruces configurados: {len(cruces)} | Partidos en Supabase ({torneo_slug}): {len(partidos_db_map)} (con stats: {len(stats_por_partido)})")
+    fixture_api = _obtener_fixture_por_categoria(base_v2, id_disp, key, nombre_api)
+    if not fixture_api and equipos_torneo:
+        fixture_api = _obtener_fixture_por_equipos(base_v2, id_disp, key, equipos_torneo)
 
     print(f"📦 Partidos únicos obtenidos de la API: {len(fixture_api)}")
-    objetivo_torneo = normalizar(torneo)
+    objetivo_torneo = normalizar(nombre_api)
 
     for c in cruces:
         jor = c["jornada"]
@@ -1422,14 +1911,14 @@ def main():
             guardar_partido_en_supabase(
                 sb, base_v2, id_disp, key,
                 {"IdPartido": c["id_partido"], "NombreEquipoLocal": loc, "NombreEquipoVisitante": vis},
-                jor, equipos_db, partidos_db_map, stats_por_partido, forzar=forzar,
+                jor, equipos_torneo, partidos_db_map, stats_por_partido,
+                torneo_slug=torneo_slug, prefijo_id=prefijo_id, forzar=forzar,
             )
             continue
 
         candidatos = [
             p for p in fixture_api
-            if not es_equipo_b(p)
-            and equipos_coinciden(loc, p["NombreEquipoLocal"])
+            if equipos_coinciden(loc, p["NombreEquipoLocal"])
             and equipos_coinciden(vis, p["NombreEquipoVisitante"])
         ]
         if objetivo_torneo and len(candidatos) > 1:
@@ -1438,19 +1927,68 @@ def main():
                 candidatos = del_torneo
 
         if not candidatos:
-            print(f"   ❓ [J{jor}] {loc} vs {vis} -> No encontrado en la API")
+            print(f"   ❓ [{torneo_slug.upper()} J{jor}] {loc} vs {vis} -> No encontrado en la API")
             continue
 
         candidatos_ordenados = sorted(candidatos, key=_fecha_orden)
         if occ >= len(candidatos_ordenados):
-            print(f"   ⏳ [J{jor}] {loc} vs {vis} -> Cruce #{occ + 1} aún no publicado en la API")
+            print(f"   ⏳ [{torneo_slug.upper()} J{jor}] {loc} vs {vis} -> Cruce #{occ + 1} aún no publicado en la API")
             continue
 
         time.sleep(0.25)
-        guardar_partido_en_supabase(sb, base_v2, id_disp, key, candidatos_ordenados[occ], jor,
-                                    equipos_db, partidos_db_map, stats_por_partido, forzar=forzar)
+        guardar_partido_en_supabase(
+            sb, base_v2, id_disp, key, candidatos_ordenados[occ], jor,
+            equipos_torneo, partidos_db_map, stats_por_partido,
+            torneo_slug=torneo_slug, prefijo_id=prefijo_id, forzar=forzar,
+        )
+
+
+def main():
+    forzar = "--forzar" in sys.argv
+    modo_vivo = "--vivo" in sys.argv
+    esperar = "--esperar" in sys.argv
+    liga_arg = None
+
+    args = [a for a in sys.argv[1:] if a not in ("--forzar", "--vivo", "--esperar")]
+
+    if "--liga" in args:
+        idx = args.index("--liga")
+        if idx + 1 < len(args):
+            liga_arg = args[idx + 1].lower().strip()
+            args = args[:idx] + args[idx + 2:]
+
+    if liga_arg and liga_arg != "todas" and liga_arg not in TORNEOS_CONFIG:
+        sys.exit(f"❌ Torneo inválido '{liga_arg}'. Opciones válidas: {', '.join(TORNEOS_CONFIG.keys())}, todas")
+
+    sb = get_supabase()
+
+    if modo_vivo:
+        filtro_vivo = None if (not liga_arg or liga_arg == "todas") else liga_arg
+        sincronizar_en_vivo(sb, esperar_si_vacio=esperar, filtro_liga=filtro_vivo)
+        return
+
+    _construir_indice_jugadores(_leer_todo(sb, "jugadores", "id,nombre,apellido,equipo_id"))
+    id_disp, key, base_v2 = acceso()
+
+    if args and args[0].isdigit():
+        tor_slug = liga_arg if (liga_arg and liga_arg in TORNEOS_CONFIG) else "superliga"
+        cfg = TORNEOS_CONFIG[tor_slug]
+        equipos_torneo = _leer_todo(sb, "equipos", "*", eq_col="torneo", eq_val=tor_slug)
+        partidos_db_rows = _leer_todo(sb, "partidos", "*", eq_col="torneo", eq_val=tor_slug)
+        partidos_db_map = {str(r["id"]): r for r in partidos_db_rows}
+        guardar_partido_en_supabase(
+            sb, base_v2, id_disp, key, {"IdPartido": args[0]}, 1,
+            equipos_torneo, partidos_db_map, {},
+            torneo_slug=tor_slug, prefijo_id=cfg["prefijo_id"], forzar=True,
+        )
+        return
+
+    torneos_a_correr = list(TORNEOS_CONFIG.keys()) if liga_arg in (None, "todas") else [liga_arg]
+    for t_slug in torneos_a_correr:
+        sincronizar_torneo_completo(sb, base_v2, id_disp, key, t_slug, forzar=forzar)
 
     print("\n✅ Sincronización completa con Supabase.")
+    sincronizar_en_vivo(sb, filtro_liga=None if liga_arg in (None, "todas") else liga_arg)
 
 
 if __name__ == "__main__":
