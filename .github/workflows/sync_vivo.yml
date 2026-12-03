@@ -6,16 +6,16 @@ on:
     - cron: '*/15 22-23,0-3 * * *'
     # Domingos por la tarde de 16:00 a 18:45 hora Argentina (19:00 a 21:45 UTC)
     - cron: '*/15 19-21 * * 0'
-  # Permite ejecutarlo manualmente desde GitHub con un clic
   workflow_dispatch:
+
+concurrency:
+  group: cab-stats-vivo
+  cancel-in-progress: false
 
 jobs:
   sync:
     runs-on: ubuntu-latest
-    concurrency:
-      group: cab-stats-vivo
-      cancel-in-progress: false
-    timeout-minutes: 25
+    timeout-minutes: 150
 
     steps:
       - name: Descargar código
@@ -27,9 +27,9 @@ jobs:
           python-version: '3.12'
 
       - name: Instalar dependencias
-        run: pip install -r requirements.txt
+        run: pip install supabase requests
 
-      - name: Ejecutar sincronización en vivo (cada 30s si hay partido)
+      - name: Sincronizar jornadas y seguir partidos en vivo (cada 30s)
         env:
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
-        run: python cab_stats.py --vivo
+        run: python cab_stats.py --liga todas
