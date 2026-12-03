@@ -32,7 +32,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from supabase import create_client, Client
 
-SUPABASE_URL = "https://bbkryilhstefmsxetknm.supabase.co"
+SUPABASE_URL = "https://azcaadnopzthgwnqwolt.supabase.co"
 SUPABASE_SECRET_KEY = os.environ.get("SUPABASE_SECRET_KEY", "")
 
 ABREVIACIONES_EQUIPOS = {
@@ -786,22 +786,28 @@ def _buscar_jugadas(o, out=None):
 
 
 def _parse_segundos_restantes(low: dict) -> float | None:
-    for k in ("tiempo", "reloj", "cronometro", "minuto", "minutos", "segundos", "tiempo_jugada", "tiempojugada"):
+    for k in ("tiempo_partido", "tiempopartido", "tiempo", "reloj", "cronometro", "minuto", "minutos", "segundos", "tiempo_jugada", "tiempojugada"):
         v = low.get(k)
         if v in (None, "", "-"):
             continue
         s = str(v).replace(",", ".").strip()
         if ":" in s:
-            ps = [re.sub(r"\D", "", x) for x in s.split(":")]
-            ps = [int(x) for x in ps if x != ""]
+            try:
+                ps = [float(re.sub(r"[^\d.]", "", x) or 0) for x in s.split(":")]
+            except Exception:
+                ps = []
             if len(ps) == 2:
-                return float(ps[0] * 60 + ps[1])
+                return ps[0] * 60 + ps[1]
             if len(ps) == 3:
-                return float(ps[0] * 3600 + ps[1] * 60 + ps[2])
+                return ps[0] * 3600 + ps[1] * 60 + ps[2]
         try:
             return float(s)
         except Exception:
             pass
+    for k, v in low.items():
+        if isinstance(v, str) and re.match(r"^\s*\d{1,2}:\d{2}(\.\d+)?\s*$", v):
+            ps = v.strip().split(":")
+            return float(int(ps[0]) * 60 + float(ps[1]))
     return None
 
 
@@ -827,13 +833,24 @@ def _extraer_marcador_jugada(low: dict) -> tuple[int | None, int | None]:
     return loc, vis
 
 
+_ORD_PERIODO = {"PRIMER": 1, "PRIMERO": 1, "SEGUNDO": 2, "TERCER": 3, "TERCERO": 3, "CUARTO": 4, "QUINTO": 5}
+
+
 def _periodo_jugada(low: dict) -> int:
-    for k in ("periodo", "cuarto", "parte", "id_periodo", "idperiodo", "num_periodo"):
+    claves = [k for k in ("periodo", "cuarto", "parte", "id_periodo", "idperiodo", "num_periodo")]
+    claves += [k for k in low if k not in claves and any(x in k for x in ("period", "cuarto", "quarter", "parte"))]
+    for k in claves:
         v = low.get(k)
-        if v not in (None, ""):
-            m = re.search(r"\d+", str(v))
-            if m and int(m.group(0)) > 0:
-                return int(m.group(0))
+        if v in (None, ""):
+            continue
+        m = re.search(r"\d+", str(v))
+        if m and int(m.group(0)) > 0:
+            return int(m.group(0))
+        for w, n in _ORD_PERIODO.items():
+            if w in str(v).upper():
+                return n
+        if re.search(r"PRORROGA|EXTRA|\bTE\b|OT", str(v).upper()):
+            return 5
     return 1
 
 
@@ -841,29 +858,20 @@ def _ordenar_jugadas_cronologico(jugadas_raw: list[dict]) -> list[dict]:
     if not jugadas_raw:
         return []
 
-    marcadores_validos = []
-    for j in jugadas_raw:
-        low = {k.lower(): v for k, v in j.items()}
-        ml, mv = _extraer_marcador_jugada(low)
-        if ml is not None and mv is not None:
-            marcadores_validos.append(ml + mv)
-
-    lista_base = list(jugadas_raw)
-    if len(marcadores_validos) >= 2 and marcadores_validos[0] > marcadores_validos[-1]:
-        lista_base.reverse()
-
     def clave_orden(item_con_idx: tuple[int, dict]):
         idx, j = item_con_idx
         low = {k.lower(): v for k, v in j.items()}
         per = _periodo_jugada(low)
-        ml, mv = _extraer_marcador_jugada(low)
-        tiene_marc = 0 if (ml is not None and mv is not None) else 1
-        suma_marc = (ml + mv) if (ml is not None and mv is not None) else 999999
+        auto_id = _to_int(low.get("autoincremental_id") or low.get("id_jugada") or low.get("idjugada"), 0)
         seg = _parse_segundos_restantes(low)
         reloj_desc = -seg if seg is not None else 0.0
-        return (per, tiene_marc, suma_marc, reloj_desc, idx)
+        ml, mv = _extraer_marcador_jugada(low)
+        suma_marc = (ml + mv) if (ml is not None and mv is not None) else -1
+        if auto_id > 0:
+            return (per, auto_id, reloj_desc, idx)
+        return (per, 0, reloj_desc, suma_marc, idx)
 
-    return [j for _, j in sorted(enumerate(lista_base), key=clave_orden)]
+    return [j for _, j in sorted(enumerate(jugadas_raw), key=clave_orden)]
 
 
 _CLAVES_FILA_JUG = {
@@ -995,15 +1003,18 @@ def _jugador_de_jugada(low, jugadores_map, hint):
             nombre = v.strip()
             break
     dorsal = str(next((low[k] for k in ("dorsal", "numero", "camiseta") if low.get(k) not in (None, "")), "")).strip()
+    dorsal_clean = dorsal.lstrip("0") or "0" if dorsal and dorsal != "-1" else ""
 
-    if jid_api:
+    if jid_api and jid_api != "-1":
         for jid, info in jugadores_map.items():
             if jid == jid_api or info.get("api_id") == jid_api:
                 return jid, info
 
-    if dorsal and hint:
+    if dorsal_clean and hint:
         for jid, info in jugadores_map.items():
-            if info["equipo_id"] == hint and info.get("dorsal") == dorsal:
+            d_info = str(info.get("dorsal") or "").strip()
+            d_info_clean = d_info.lstrip("0") or "0" if d_info else ""
+            if info["equipo_id"] == hint and d_info_clean == dorsal_clean:
                 return jid, info
 
     if nombre:
@@ -1073,23 +1084,53 @@ def _obtener_todas_las_jugadas_api(base_v2, id_disp, key, partido_id_api, datos)
         fuentes.append(datos)
 
     endpoints = [
-        ("envivo/jugadas.ashx", {"id_partido": partido_id_api}),
-        ("envivo/jugadas.ashx", {"idpartido": partido_id_api}),
-        ("envivo/partido.ashx", {"id_partido": partido_id_api}),
-        ("envivo/partido.ashx", {"idpartido": partido_id_api}),
-        ("envivo/playbyplay.ashx", {"id_partido": partido_id_api}),
+        ("envivo/jugadas.ashx", "id_partido"),
+        ("envivo/jugadas.ashx", "idpartido"),
+        ("envivo/playbyplay.ashx", "id_partido"),
+        ("envivo/partido.ashx", "id_partido"),
     ]
-    for ep, extra in endpoints:
-        try:
-            res = post_seguro(base_v2 + ep, {"id_dispositivo": id_disp, "key": key, **extra})
-            if isinstance(res, dict) and res.get("resultado") == "correcto":
-                fuentes.append(res)
-                if _buscar_jugadas(res):
-                    break
-        except SystemExit:
-            raise
-        except Exception:
-            pass
+
+    for ep, param_id in endpoints:
+        base_payload = {"id_dispositivo": id_disp, "key": key, param_id: partido_id_api}
+        halladas_en_ep = False
+
+        skip = 0
+        firmas_pagina_prev = None
+        for _ in range(30):
+            try:
+                res = post_seguro(base_v2 + ep, {**base_payload, "skip": skip})
+            except SystemExit:
+                raise
+            except Exception:
+                break
+            if not isinstance(res, dict) or res.get("resultado") != "correcto":
+                break
+            j_pag = _buscar_jugadas(res)
+            if not j_pag:
+                break
+            firmas_actual = tuple(str(x.get("id_jugada") or x.get("idjugada") or x) for x in j_pag)
+            if firmas_actual == firmas_pagina_prev:
+                break
+            firmas_pagina_prev = firmas_actual
+            fuentes.append(res)
+            halladas_en_ep = True
+            if len(j_pag) < 20:
+                break
+            skip += len(j_pag)
+
+        if halladas_en_ep and skip == 0:
+            for per in range(1, 7):
+                for param_per in ("periodo", "id_periodo", "cuarto"):
+                    try:
+                        res_p = post_seguro(base_v2 + ep, {**base_payload, param_per: per})
+                        if isinstance(res_p, dict) and res_p.get("resultado") == "correcto" and _buscar_jugadas(res_p):
+                            fuentes.append(res_p)
+                            break
+                    except SystemExit:
+                        raise
+                    except Exception:
+                        pass
+            break
 
     jugadas_unicas = []
     vistos_id = set()
@@ -1109,7 +1150,7 @@ def _obtener_todas_las_jugadas_api(base_v2, id_disp, key, partido_id_api, datos)
 
             seg_norm = str(_parse_segundos_restantes(low) or "")
             firma = (
-                str(low.get("periodo") or low.get("cuarto") or ""),
+                str(_periodo_jugada(low)),
                 seg_norm,
                 normalizar(str(low.get("accion_tipo") or low.get("accion") or "")),
                 str(_extraer_marcador_jugada(low)),
@@ -1122,7 +1163,7 @@ def _obtener_todas_las_jugadas_api(base_v2, id_disp, key, partido_id_api, datos)
     return jugadas_unicas
 
 
-def procesar_jugadas_anotacion(sb: Client, base_v2, id_disp, key, partido_id_api, partido_id_db, local_id, visit_id, datos, jugadores_map):
+def procesar_jugadas_anotacion(sb: Client, base_v2, id_disp, key, partido_id_api, partido_id_db, local_id, visit_id, datos, jugadores_map, forzar=False, id_local_api="", id_visit_api=""):
     jugadas_raw = datos.get("_jugadas_live") if isinstance(datos, dict) and "_jugadas_live" in datos else None
     if jugadas_raw is None:
         jugadas_raw = _obtener_todas_las_jugadas_api(base_v2, id_disp, key, partido_id_api, datos)
@@ -1132,48 +1173,105 @@ def procesar_jugadas_anotacion(sb: Client, base_v2, id_disp, key, partido_id_api
     jugadas_ordenadas = _ordenar_jugadas_cronologico(jugadas_raw)
 
     filas_jugadas = []
-    prev_loc = prev_vis = orden = 0
+    prev_loc = 0
+    prev_vis = 0
+    marc_loc = 0
+    marc_vis = 0
+    orden = 0
+
+    mapa_pts_accion = {
+        "CANASTA-1P": 1, "CANASTA1P": 1, "TIRO-LIBRE-ANOTADO": 1,
+        "CANASTA-2P": 2, "CANASTA2P": 2,
+        "CANASTA-3P": 3, "CANASTA3P": 3,
+    }
 
     for j in jugadas_ordenadas:
         low = {k.lower(): v for k, v in j.items()}
-        accion_tipo = str(low.get("accion_tipo") or low.get("accion") or low.get("tipo_accion") or "").upper()
+        accion_tipo = str(low.get("accion_tipo") or low.get("accion") or low.get("tipo_accion") or "").upper().strip()
 
-        if any(neg in accion_tipo for neg in ("FALLAD", "ERRAD", "NO ANOT", "REBOTE", "FALTA", "PERDIDA", "ROBO", "TAPON", "CAMBIO", "TIEMPO")):
-            c_loc, c_vis = _extraer_marcador_jugada(low)
-            if c_loc is not None and c_vis is not None and c_loc >= prev_loc and c_vis >= prev_vis:
-                prev_loc, prev_vis = c_loc, c_vis
-            continue
-
+        pts = mapa_pts_accion.get(accion_tipo)
         cur_loc, cur_vis = _extraer_marcador_jugada(low)
-        if cur_loc is None or cur_vis is None:
-            continue
 
-        diff_loc = cur_loc - prev_loc
-        diff_vis = cur_vis - prev_vis
+        if pts is None:
+            if any(neg in accion_tipo for neg in ("FALLAD", "ERRAD", "NO ANOT", "REBOTE", "FALTA", "PERDIDA", "ROBO", "TAPON", "CAMBIO", "TIEMPO", "INICIO", "FINAL", "FLECHA", "TECNICA", "ANTIDEPORTIVA")):
+                if cur_loc is not None and cur_vis is not None and (cur_loc > 0 or cur_vis > 0):
+                    prev_loc, prev_vis = cur_loc, cur_vis
+                continue
+            if cur_loc is not None and cur_vis is not None:
+                dl = cur_loc - prev_loc
+                dv = cur_vis - prev_vis
+                if dl in (1, 2, 3) and dv == 0:
+                    pts = dl
+                elif dv in (1, 2, 3) and dl == 0:
+                    pts = dv
+            if pts is None:
+                continue
 
-        if diff_loc in (1, 2, 3) and diff_vis == 0:
-            pts = diff_loc
-            hint = local_id
-        elif diff_vis in (1, 2, 3) and diff_loc == 0:
-            pts = diff_vis
-            hint = visit_id
-        else:
-            if cur_loc >= prev_loc and cur_vis >= prev_vis:
-                prev_loc, prev_vis = cur_loc, cur_vis
-            continue
+        hint = None
+        eq_api = str(low.get("equipo_id") or "").strip()
+        if cur_loc is not None and cur_vis is not None and (cur_loc > 0 or cur_vis > 0):
+            if cur_loc - prev_loc == pts and cur_vis == prev_vis:
+                hint = local_id
+                if eq_api and eq_api != "-1" and not id_local_api:
+                    id_local_api = eq_api
+            elif cur_vis - prev_vis == pts and cur_loc == prev_loc:
+                hint = visit_id
+                if eq_api and eq_api != "-1" and not id_visit_api:
+                    id_visit_api = eq_api
 
-        jid_raw, j_info = _jugador_de_jugada(low, jugadores_map, hint)
+        if not hint and eq_api and eq_api != "-1":
+            if id_local_api and eq_api == str(id_local_api):
+                hint = local_id
+            elif id_visit_api and eq_api == str(id_visit_api):
+                hint = visit_id
+
+        low_con_comp = dict(low)
+        if not low_con_comp.get("id_jugador") and low_con_comp.get("componente_id") not in (None, "", "-1"):
+            low_con_comp["id_jugador"] = low_con_comp["componente_id"]
+
+        jid_raw, j_info = _jugador_de_jugada(low_con_comp, jugadores_map, hint)
+
+        if not jid_raw and not hint:
+            dorsal_j = str(low.get("dorsal") or "").strip()
+            dorsal_j_clean = dorsal_j.lstrip("0") or "0" if dorsal_j and dorsal_j != "-1" else ""
+            if dorsal_j_clean:
+                cands_dorsal = [
+                    (jid, info) for jid, info in jugadores_map.items()
+                    if (str(info.get("dorsal") or "").strip().lstrip("0") or "0") == dorsal_j_clean
+                ]
+                if len(cands_dorsal) == 1:
+                    jid_raw, j_info = cands_dorsal[0]
+                    if eq_api and eq_api != "-1":
+                        if j_info["equipo_id"] == local_id:
+                            id_local_api = eq_api
+                        elif j_info["equipo_id"] == visit_id:
+                            id_visit_api = eq_api
+
         if not jid_raw:
             jid_raw = ""
             if not _warn_jug[0]:
                 _warn_jug[0] = True
                 print(f"   ⚠️  Jugada sin jugador reconocido: {json.dumps(j, ensure_ascii=False)[:400]}")
-        eq_id = j_info["equipo_id"] if jid_raw else hint
 
-        prev_loc, prev_vis = cur_loc, cur_vis
+        eq_id = j_info["equipo_id"] if jid_raw else (hint or local_id)
+
+        if cur_loc is not None and cur_vis is not None and (cur_loc > 0 or cur_vis > 0):
+            prev_loc, prev_vis = cur_loc, cur_vis
+
+        if eq_id == local_id:
+            marc_loc += pts
+        elif eq_id == visit_id:
+            marc_vis += pts
 
         nombre_jug = j_info["nombre"] if jid_raw else (j_info or "JUGADOR")
         nombre_jug = _nombre_apellido_coma(nombre_jug)
+
+        seg_jug = _parse_segundos_restantes(low)
+        if seg_jug is not None:
+            m_jug, s_jug = divmod(int(seg_jug), 60)
+            minuto_jug = f"{m_jug:02d}:{s_jug:02d}"
+        else:
+            minuto_jug = None
 
         orden += 1
         filas_jugadas.append({
@@ -1184,43 +1282,33 @@ def procesar_jugadas_anotacion(sb: Client, base_v2, id_disp, key, partido_id_api
             "jugador_id": jid_raw,
             "jugador_nombre": nombre_jug,
             "puntos_sumados": pts,
-            "marcador_local": cur_loc,
-            "marcador_visitante": cur_vis,
+            "marcador_local": marc_loc,
+            "marcador_visitante": marc_vis,
             "periodo": _periodo_jugada(low),
+            "minuto": minuto_jug,
         })
 
     if not filas_jugadas:
         return 0
 
-    filas_jugadas.reverse()
-    marc_loc = 0
-    marc_vis = 0
-    for idx, fila in enumerate(filas_jugadas, start=1):
-        if fila["equipo_id"] == local_id:
-            marc_loc += fila["puntos_sumados"]
-        elif fila["equipo_id"] == visit_id:
-            marc_vis += fila["puntos_sumados"]
-        fila["orden"] = idx
-        fila["id"] = _jugada_row_id(partido_id_db, idx)
-        fila["marcador_local"] = marc_loc
-        fila["marcador_visitante"] = marc_vis
-
     if not _debug_jugada_impresa[0]:
         _debug_jugada_impresa[0] = True
-        muestra = [f"#{f['orden']} +{f['puntos_sumados']} {f['jugador_nombre']} ({f['marcador_local']}-{f['marcador_visitante']})" for f in filas_jugadas[:3]]
-        print(f"   🔍 [PRIMERAS 3 JUGADAS GUARDADAS]: {' | '.join(muestra)}")
+        muestra = [f"#{f['orden']} [Q{f['periodo']} {f.get('minuto')}] +{f['puntos_sumados']} {f['jugador_nombre']} ({f['marcador_local']}-{f['marcador_visitante']})" for f in filas_jugadas[:3]]
+        ult = filas_jugadas[-1]
+        print(f"   🔍 [PRIMERAS 3]: {' | '.join(muestra)}")
+        print(f"   🔍 [ÚLTIMA]: #{ult['orden']} [Q{ult['periodo']} {ult.get('minuto')}] +{ult['puntos_sumados']} {ult['jugador_nombre']} ({ult['marcador_local']}-{ult['marcador_visitante']})")
 
-    # Evitar escribir en Supabase si la cantidad de jugadas no cambió desde la última vuelta
     firma_jug = (len(filas_jugadas), marc_loc, marc_vis)
-    if _jugadas_count_cache.get(partido_id_db) == firma_jug:
-        return 0
+    if not forzar:
+        if _jugadas_count_cache.get(partido_id_db) == firma_jug:
+            return 0
 
-    existentes_res = _sb_retry(
-        lambda: sb.table("partidos_jugadas").select("id", count="exact").eq("partido_id", partido_id_db).execute()
-    )
-    if (existentes_res.count or 0) == len(filas_jugadas):
-        _jugadas_count_cache[partido_id_db] = firma_jug
-        return 0
+        existentes_res = _sb_retry(
+            lambda: sb.table("partidos_jugadas").select("id", count="exact").eq("partido_id", partido_id_db).execute()
+        )
+        if (existentes_res.count or 0) == len(filas_jugadas):
+            _jugadas_count_cache[partido_id_db] = firma_jug
+            return 0
 
     _sb_retry(lambda: sb.table("partidos_jugadas").delete().eq("partido_id", partido_id_db).execute())
     for i in range(0, len(filas_jugadas), 500):
@@ -1488,7 +1576,6 @@ def guardar_partido_en_supabase(
     pts_loc = max(pts_loc, suma_pts_loc)
     pts_vis = max(pts_vis, suma_pts_vis)
 
-    # Descargar jugadas en vivo antes de calcular cuarto y reloj
     if datos and (necesita_jugadas or esta_en_curso_previo or pts_loc > 0 or pts_vis > 0):
         jugadas_live = _obtener_todas_las_jugadas_api(base_v2, id_disp, key, id_partido_api, datos)
         if jugadas_live:
@@ -1604,6 +1691,9 @@ def guardar_partido_en_supabase(
         except Exception as e:
             print(f"   ❌ Error actualizando tiempo_jugado: {e}")
 
+    id_loc_api = str(p_meta.get("IdEquipoLocal") or (datos.get("partido") or {}).get("idlocal") or (datos.get("estadisticas") or {}).get("idequipolocal") or "").strip()
+    id_vis_api = str(p_meta.get("IdEquipoVisitante") or (datos.get("partido") or {}).get("idvisitante") or (datos.get("estadisticas") or {}).get("idequipovisitante") or "").strip()
+
     cant_jugadas = 0
     if necesita_jugadas or es_en_curso:
         try:
@@ -1611,6 +1701,7 @@ def guardar_partido_en_supabase(
                 sb=sb, base_v2=base_v2, id_disp=id_disp, key=key,
                 partido_id_api=id_partido_api, partido_id_db=id_partido_db,
                 local_id=loc_id, visit_id=vis_id, datos=datos, jugadores_map=jugadores_map,
+                forzar=forzar, id_local_api=id_loc_api, id_visit_api=id_vis_api,
             )
             if cant_jugadas > 0:
                 acciones_hechas.append(f"{cant_jugadas} jugadas")
@@ -1970,7 +2061,7 @@ def main():
     _construir_indice_jugadores(_leer_todo(sb, "jugadores", "id,nombre,apellido,equipo_id"))
     id_disp, key, base_v2 = acceso()
 
-    if args and args[0].isdigit():
+    if args:
         tor_slug = liga_arg if (liga_arg and liga_arg in TORNEOS_CONFIG) else "superliga"
         cfg = TORNEOS_CONFIG[tor_slug]
         equipos_torneo = _leer_todo(sb, "equipos", "*", eq_col="torneo", eq_val=tor_slug)
