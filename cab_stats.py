@@ -531,6 +531,19 @@ def _parse_fecha_iso(fecha_raw, hora_raw="") -> str:
     return f"{y:04d}-{mo:02d}-{d:02d}T{h:02d}:{mi:02d}:00-03:00"
 
 
+def _fechas_distintas(fecha_db_raw, fecha_nueva_iso: str) -> bool:
+    """Compara si dos fechas/horas ISO representan un instante distinto."""
+    s_db = str(fecha_db_raw or "").strip()
+    if not s_db:
+        return True
+    try:
+        dt_db = datetime.fromisoformat(s_db.replace("Z", "+00:00"))
+        dt_new = datetime.fromisoformat(fecha_nueva_iso.replace("Z", "+00:00"))
+        return abs((dt_db - dt_new).total_seconds()) >= 60
+    except Exception:
+        return s_db[:16] != fecha_nueva_iso[:16]
+
+
 def _fecha_orden(p: dict):
     f = str(p.get("Fecha") or "")
     hora = str(p.get("Hora") or "")
@@ -1413,6 +1426,46 @@ def _reloj_partido(datos):
     return f"{m:02d}:{sg:02d}"
 
 
+def _notificar_partido_edge(sb: Client, evento: str, partido_row: dict):
+    """Registra en partidos_notificaciones (para no duplicar) y dispara la Edge Function."""
+    pid = str(partido_row.get("id") or "").strip()
+    if not pid:
+        return
+    try:
+        ya_enviada = _sb_retry(
+            lambda: sb.table("partidos_notificaciones")
+            .select("partido_id")
+            .eq("partido_id", pid)
+            .eq("tipo", evento)
+            .execute()
+            .data or []
+        )
+        if ya_enviada:
+            return
+
+        _sb_retry(
+            lambda: sb.table("partidos_notificaciones").upsert({
+                "partido_id": pid,
+                "tipo": evento,
+            }).execute()
+        )
+
+        url_fn = f"{SUPABASE_URL}/functions/v1/notificar-partidos"
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {SUPABASE_SECRET_KEY}",
+        }
+        get_session().post(
+            url_fn,
+            headers=headers,
+            json={"evento": evento, "partido": partido_row},
+            timeout=(5, 10),
+        )
+        print(f"   🔔 Notificación '{evento}' enviada para {pid}")
+    except Exception as e:
+        print(f"   ⚠️  No se pudo enviar notificación '{evento}' ({pid}): {e}")
+
+
 def guardar_partido_en_supabase(
     sb: Client, base_v2, id_disp, key, p_meta, jornada_num,
     equipos_torneo, partidos_db_map, stats_por_partido,
@@ -1602,6 +1655,8 @@ def guardar_partido_en_supabase(
         "minuto": minuto_val,
     }
 
+    fecha_cambio = partido_existe and _fechas_distintas(ya_en_db.get("fecha"), fecha_iso)
+
     if not partido_existe:
         _sb_retry(lambda: sb.table("partidos").insert(partido_row).execute())
     elif estado_previo != "terminado":
@@ -1611,16 +1666,22 @@ def guardar_partido_en_supabase(
             or str(ya_en_db.get("estado") or "") != estado_db
             or ya_en_db.get("cuarto") != cuarto_val
             or ya_en_db.get("minuto") != minuto_val
+            or fecha_cambio
         )
         if cambio_partido:
             _sb_retry(lambda: sb.table("partidos").update({
                 "puntos_local": pts_loc,
                 "puntos_visitante": pts_vis,
                 "estado": estado_db,
+                "fecha": fecha_iso,
                 "torneo": torneo_slug,
                 "minuto": minuto_val,
                 "cuarto": cuarto_val,
             }).eq("id", id_partido_db).execute())
+
+    # Disparar notificación push cuando el partido pasa a 'terminado'
+    if partido_existe and estado_previo != "terminado" and estado_db == "terminado":
+        _notificar_partido_edge(sb, "final", partido_row)
 
     if datos and not stats_upserts:
         print(f"   ⚠️  [{torneo_slug.upper()} J{jornada_num}] {loc_nombre} vs {vis_nombre}: acta sin jugadores reconocidos. Claves: {list(datos.keys())[:15]}")
@@ -1630,6 +1691,8 @@ def guardar_partido_en_supabase(
         partidos_db_map[id_partido_db] = partido_row
         if not partido_existe:
             print(f"   📅 [{torneo_slug.upper()} J{jornada_num}] {loc_nombre} vs {vis_nombre} ({fecha_iso[:16]}) -> '{estado_db}'")
+        elif fecha_cambio:
+            print(f"   🗓️  [{torneo_slug.upper()} J{jornada_num}] {loc_nombre} vs {vis_nombre} -> Fecha actualizada a {fecha_iso[:16]}")
         elif es_en_curso and tiene_stats_en_db:
             print(f"   🔴 [{torneo_slug.upper()} J{jornada_num}] {loc_nombre} {pts_loc}-{pts_vis} {vis_nombre} -> '{estado_db}' ({len(filas_existentes_db)} stats en DB, sin actualizar)")
         elif es_en_curso:
@@ -1639,6 +1702,8 @@ def guardar_partido_en_supabase(
         return
 
     acciones_hechas = []
+    if fecha_cambio:
+        acciones_hechas.append(f"fecha {fecha_iso[:16]}")
 
     if necesita_stats_nuevos or es_en_curso or esta_en_curso_previo:
         try:
@@ -1849,6 +1914,12 @@ def sincronizar_en_vivo(sb: Client, esperar_si_vacio: bool = False, filtro_liga:
 
     while True:
         try:
+            # Revisar también si algún partido programado arranca en los próximos 30 minutos
+            try:
+                _sb_retry(lambda: sb.rpc("chequear_partidos_proximos_30m", {}).execute())
+            except Exception:
+                pass
+
             activos = _partidos_activos_en_supabase(sb, filtro_liga)
             hora_log = datetime.now().strftime("%H:%M:%S")
 
@@ -2078,9 +2149,15 @@ def main():
     for t_slug in torneos_a_correr:
         sincronizar_torneo_completo(sb, base_v2, id_disp, key, t_slug, forzar=forzar)
 
+    try:
+        _sb_retry(lambda: sb.rpc("chequear_partidos_proximos_30m", {}).execute())
+    except Exception:
+        pass
+
     print("\n✅ Sincronización completa con Supabase.")
     sincronizar_en_vivo(sb, filtro_liga=None if liga_arg in (None, "todas") else liga_arg)
 
 
 if __name__ == "__main__":
     main()
+```[cite: 26]
