@@ -2123,16 +2123,17 @@ def main():
         sys.exit(f"❌ Torneo inválido '{liga_arg}'. Opciones válidas: {', '.join(TORNEOS_CONFIG.keys())}, todas")
 
     sb = get_supabase()
+    filtro_vivo = None if (not liga_arg or liga_arg == "todas") else liga_arg
 
+    # 1. Si se pasó --vivo explícitamente, corre solo el bucle en vivo
     if modo_vivo:
-        filtro_vivo = None if (not liga_arg or liga_arg == "todas") else liga_arg
         sincronizar_en_vivo(sb, esperar_si_vacio=esperar, filtro_liga=filtro_vivo)
         return
 
-    _construir_indice_jugadores(_leer_todo(sb, "jugadores", "id,nombre,apellido,equipo_id"))
-    id_disp, key, base_v2 = acceso()
-
+    # 2. Si se pasó un ID de partido puntual por argumento
     if args:
+        _construir_indice_jugadores(_leer_todo(sb, "jugadores", "id,nombre,apellido,equipo_id"))
+        id_disp, key, base_v2 = acceso()
         tor_slug = liga_arg if (liga_arg and liga_arg in TORNEOS_CONFIG) else "superliga"
         cfg = TORNEOS_CONFIG[tor_slug]
         equipos_torneo = _leer_todo(sb, "equipos", "*", eq_col="torneo", eq_val=tor_slug)
@@ -2145,6 +2146,14 @@ def main():
         )
         return
 
+    # 3. Flujo normal: PRIMERO chequea y sigue los partidos en vivo
+    print("📡 Verificando partidos en vivo antes de la sincronización general...")
+    sincronizar_en_vivo(sb, esperar_si_vacio=False, filtro_liga=filtro_vivo)
+
+    # 4. LUEGO ejecuta la sincronización completa de los torneos
+    _construir_indice_jugadores(_leer_todo(sb, "jugadores", "id,nombre,apellido,equipo_id"))
+    id_disp, key, base_v2 = acceso()
+
     torneos_a_correr = list(TORNEOS_CONFIG.keys()) if liga_arg in (None, "todas") else [liga_arg]
     for t_slug in torneos_a_correr:
         sincronizar_torneo_completo(sb, base_v2, id_disp, key, t_slug, forzar=forzar)
@@ -2155,7 +2164,7 @@ def main():
         pass
 
     print("\n✅ Sincronización completa con Supabase.")
-    sincronizar_en_vivo(sb, filtro_liga=None if liga_arg in (None, "todas") else liga_arg)
+
 
 
 if __name__ == "__main__":
