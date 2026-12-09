@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Sincroniza partidos, jugadores, estadísticas PFSY y jugadas de anotación en Supabase.
+Sincroniza partidos, jugadores, directores técnicos, estadísticas PFSY y jugadas de anotación en Supabase.
 Soporta múltiples torneos ('superliga' y 'primera_a') con ambos calendarios embebidos
 en el código (admite tanto nombres completos como abreviaciones en los cruces).
 
@@ -9,7 +9,7 @@ en el código (admite tanto nombres completos como abreviaciones en los cruces).
   Antes de correrlo (PowerShell):
     $env:SUPABASE_SECRET_KEY="tu_clave"
 
-  python cab_stats.py                    # Sincroniza Superliga (por defecto)
+  python cab_stats.py                    # Sincroniza Superliga y Primera A (en vivo primero)
   python cab_stats.py --liga primera_a   # Sincroniza Primera A
   python cab_stats.py --liga todas       # Sincroniza Superliga y Primera A
   python cab_stats.py --vivo             # Bucle cada 30s para partidos en curso (ambos torneos)
@@ -26,7 +26,7 @@ import threading
 import time
 import unicodedata
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -303,12 +303,14 @@ TIPO_DISPOSITIVO = "movil"
 VERSION = "010000"
 TIMEOUT = (6, 20)
 INTERVALO_VIVO_SEG = 30
+AR_TZ = timezone(timedelta(hours=-3))
 
 _thread_local = threading.local()
 _sesion_cache = None
 _fixture_api_cache = {}
 _jugadas_count_cache = {}
 _ultimo_hash_stats = {}
+_dt_intentados = set()
 
 
 def get_supabase() -> Client:
@@ -524,7 +526,7 @@ def _parse_fecha_iso(fecha_raw, hora_raw="") -> str:
             h, mi = int(mh.group(1)), int(mh.group(2))
 
     if y is None:
-        now = datetime.now()
+        now = datetime.now(AR_TZ)
         y, mo, d = now.year, now.month, now.day
     if h is None:
         h, mi = 21, 0
@@ -542,6 +544,21 @@ def _fechas_distintas(fecha_db_raw, fecha_nueva_iso: str) -> bool:
         return abs((dt_db - dt_new).total_seconds()) >= 60
     except Exception:
         return s_db[:16] != fecha_nueva_iso[:16]
+
+
+def _ya_arranco_por_fecha(fecha_iso: str) -> bool:
+    """Devuelve True si la fecha/hora programada del partido ya llegó o pasó (y no es de hace más de 6h sin datos)."""
+    if not fecha_iso:
+        return False
+    try:
+        dt_partido = datetime.fromisoformat(str(fecha_iso).replace("Z", "+00:00"))
+        if dt_partido.tzinfo is None:
+            dt_partido = dt_partido.replace(tzinfo=AR_TZ)
+        ahora = datetime.now(AR_TZ)
+        transcurrido = (ahora - dt_partido).total_seconds()
+        return 0 <= transcurrido <= 6 * 3600
+    except Exception:
+        return False
 
 
 def _fecha_orden(p: dict):
@@ -1353,7 +1370,7 @@ def _buscar_partido_existente(id_api: str, jornada_num: int, loc_id: str, vis_id
     return None
 
 
-def _detectar_estado_y_cuarto(est_meta: str, datos: dict | None, pts_loc: int, pts_vis: int, tiene_stats: bool) -> str:
+def _detectar_estado_y_cuarto(est_meta: str, datos: dict | None, pts_loc: int, pts_vis: int, tiene_stats: bool, fecha_iso: str = "") -> str:
     textos_estado = [normalizar(est_meta)]
     finalizado_flag = False
     en_vivo_flag = False
@@ -1388,7 +1405,14 @@ def _detectar_estado_y_cuarto(est_meta: str, datos: dict | None, pts_loc: int, p
     if finalizado_flag or any(k in combinado for k in ("FINAL", "JUGAD", "CERRAD", "TERMIN", "CONCLUID")):
         return "terminado"
 
-    if en_vivo_flag or any(k in combinado for k in ("VIVO", "CURSO", "JUGANDO", "CUARTO", "DESCANSO", "PRORROGA", "1C", "2C", "3C", "4C", "TE")) or tiene_stats or pts_loc > 0 or pts_vis > 0:
+    if (
+        en_vivo_flag
+        or any(k in combinado for k in ("VIVO", "CURSO", "JUGANDO", "CUARTO", "DESCANSO", "PRORROGA", "1C", "2C", "3C", "4C", "TE"))
+        or tiene_stats
+        or pts_loc > 0
+        or pts_vis > 0
+        or _ya_arranco_por_fecha(fecha_iso)
+    ):
         if periodo_actual == 0:
             for c_num in (5, 4, 3, 2, 1):
                 if f"{c_num}C" in combinado or f"CUARTO {c_num}" in combinado:
@@ -1424,6 +1448,47 @@ def _reloj_partido(datos):
         return None
     m, sg = divmod(int(-mejor[1]), 60)
     return f"{m:02d}:{sg:02d}"
+
+
+def _buscar_dts(o, ruta="", out=None):
+    out = [] if out is None else out
+    if isinstance(o, dict):
+        for k, v in o.items():
+            kl = str(k).lower()
+            if isinstance(v, (str, int)) and v not in ("", 0) and re.search(r"tecnico|entrenador|coach|director|^dt|_dt|dt_|^dt$", kl):
+                if not re.search(r"^id|_id$|^id_", kl):
+                    out.append((f"{ruta}{k}", v))
+            elif isinstance(v, (dict, list)):
+                _buscar_dts(v, f"{ruta}{k}.", out)
+    elif isinstance(o, list):
+        for v in o:
+            _buscar_dts(v, ruta, out)
+    return out
+
+
+def _extraer_dts(datos):
+    """Devuelve (dt_local, dt_visitante); None si no se encuentra."""
+    hallados = [
+        (k, str(v).strip())
+        for k, v in _buscar_dts(datos)
+        if isinstance(v, str) and v.strip() and not re.search(r"asist|ayud", k.lower())
+    ]
+    loc = vis = None
+    sin_lado = []
+    for k, v in hallados:
+        kl = k.lower()
+        if "local" in kl and loc is None:
+            loc = v
+        elif "visit" in kl and vis is None:
+            vis = v
+        else:
+            sin_lado.append(v)
+    for v in sin_lado:
+        if loc is None:
+            loc = v
+        elif vis is None and v != loc:
+            vis = v
+    return loc, vis
 
 
 def _notificar_partido_edge(sb: Client, evento: str, partido_row: dict):
@@ -1466,6 +1531,31 @@ def _notificar_partido_edge(sb: Client, evento: str, partido_row: dict):
         print(f"   ⚠️  No se pudo enviar notificación '{evento}' ({pid}): {e}")
 
 
+def _promover_programados_iniciados(sb: Client, filtro_liga: str | None = None):
+    """Pasa a 'en_curso' cualquier partido en Supabase en estado 'programado' cuya fecha/hora ya haya llegado."""
+    try:
+        def _query():
+            q = sb.table("partidos").select("*").eq("estado", "programado")
+            if filtro_liga:
+                q = q.eq("torneo", filtro_liga)
+            return q.execute().data or []
+
+        programados = _sb_retry(_query)
+        for p in programados:
+            if _ya_arranco_por_fecha(str(p.get("fecha") or "")):
+                pid = str(p["id"])
+                _sb_retry(
+                    lambda pid_w=pid: sb.table("partidos")
+                    .update({"estado": "en_curso"})
+                    .eq("id", pid_w)
+                    .eq("estado", "programado")
+                    .execute()
+                )
+                print(f"   🟢 Partido {pid} ({p.get('local_id')} vs {p.get('visitante_id')}) pasado de 'programado' a 'en_curso' por horario.")
+    except Exception as e:
+        print(f"   ⚠️  Error promoviendo partidos programados a en_curso: {e}")
+
+
 def guardar_partido_en_supabase(
     sb: Client, base_v2, id_disp, key, p_meta, jornada_num,
     equipos_torneo, partidos_db_map, stats_por_partido,
@@ -1497,14 +1587,22 @@ def guardar_partido_en_supabase(
 
     filas_existentes_db = stats_por_partido.get(id_partido_db, []) if partido_existe else []
     tiene_stats_en_db = len(filas_existentes_db) > 0
-    filas_con_cero = [r for r in filas_existentes_db if _es_tiempo_cero(r.get("tiempo_jugado"))]
+    filas_con_cero = [
+        r for r in filas_existentes_db
+        if _es_tiempo_cero(r.get("tiempo_jugado")) and not str(r.get("jugador_id") or "").startswith("dt_")
+    ]
 
     esta_en_curso_previo = estado_previo.startswith("en_curso") or estado_previo.startswith("en curso")
     necesita_stats_nuevos = not partido_existe or not tiene_stats_en_db
     necesita_fix_minutos = tiene_stats_en_db and len(filas_con_cero) > 0
+    necesita_dt = (
+        tiene_stats_en_db
+        and id_partido_db not in _dt_intentados
+        and not any(str(r.get("jugador_id") or "").startswith("dt_") for r in filas_existentes_db)
+    )
     necesita_jugadas = forzar or esta_en_curso_previo or not partido_existe or not ya_en_db.get("_jugadas_completas")
 
-    if partido_existe and estado_previo == "terminado" and not necesita_stats_nuevos and not necesita_fix_minutos and not necesita_jugadas:
+    if partido_existe and estado_previo == "terminado" and not necesita_stats_nuevos and not necesita_fix_minutos and not necesita_jugadas and not necesita_dt:
         print(f"   ⏭️  [{torneo_slug.upper()} J{jornada_num}] {loc_nombre} vs {vis_nombre} -> Ya agregado")
         return
 
@@ -1634,9 +1732,48 @@ def guardar_partido_en_supabase(
         if jugadas_live:
             datos["_jugadas_live"] = jugadas_live
 
-    estado_db = _detectar_estado_y_cuarto(est_raw, datos, pts_loc, pts_vis, bool(stats_upserts))
-    es_en_curso = estado_db.startswith("en_curso")
     fecha_iso = _parse_fecha_iso(fecha_acta or p_meta.get("Fecha"), hora_acta or hora_meta)
+    estado_db = _detectar_estado_y_cuarto(est_raw, datos, pts_loc, pts_vis, bool(stats_upserts), fecha_iso=fecha_iso)
+    es_en_curso = estado_db.startswith("en_curso")
+
+    # Agregar directores técnicos (posicion = "DT") con pfsy = diferencia (máx. 15) si gana su equipo al terminar
+    if datos and stats_upserts:
+        dt_loc, dt_vis = _extraer_dts(datos)
+        dif = pts_loc - pts_vis
+        for dt_nombre, dt_eq, dt_pfsy in (
+            (dt_loc, loc_id, min(dif, 15) if estado_db == "terminado" and dif > 0 else 0),
+            (dt_vis, vis_id, min(-dif, 15) if estado_db == "terminado" and dif < 0 else 0),
+        ):
+            if not dt_nombre or not dt_eq:
+                continue
+            dt_id = "dt_" + limpiar_id(normalizar(dt_nombre).replace(" ", "_"))
+            if dt_id not in _EXISTENTES:
+                nom, ape = _split_nombre(dt_nombre)
+                jugadores_upserts[dt_id] = {
+                    "id": dt_id,
+                    "nombre": nom,
+                    "apellido": ape,
+                    "equipo_id": dt_eq,
+                    "posicion": "DT",
+                }
+            cero = {k: 0 for k in (
+                "puntos", "canasta1p", "tiro1p", "tiro1fallado", "canasta2p", "tiro2p", "tiro2fallado",
+                "canasta3p", "tiro3p", "tiro3fallado", "rebotedefensivo", "reboteofensivo", "rebotes",
+                "asistencias", "recuperaciones", "perdidas", "taponescometidos", "taponesrecibidos",
+                "faltascometidas", "faltasrecibidas",
+            )}
+            stats_upserts.append({
+                "id": f"{id_partido_db}_{dt_id}",
+                "partido_id": id_partido_db,
+                "jugador_id": dt_id,
+                "jornada": jornada_num,
+                "dorsal": "",
+                "tiempo_jugado": "00:00",
+                "capitan": False,
+                "quintetotitular": False,
+                **cero,
+                "pfsy": dt_pfsy,
+            })
 
     cuarto_val = int(estado_db.rsplit("_", 1)[-1]) if es_en_curso and estado_db[-1].isdigit() else None
     minuto_val = _reloj_partido(datos) if es_en_curso else None
@@ -1704,6 +1841,20 @@ def guardar_partido_en_supabase(
     acciones_hechas = []
     if fecha_cambio:
         acciones_hechas.append(f"fecha {fecha_iso[:16]}")
+
+    _dt_intentados.add(id_partido_db)
+    if necesita_dt and not (necesita_stats_nuevos or es_en_curso or esta_en_curso_previo):
+        try:
+            dt_rows = [x for x in stats_upserts if x["jugador_id"].startswith("dt_")]
+            nuevos = list(jugadores_upserts.values())
+            if nuevos:
+                _sb_retry(lambda: sb.table("jugadores").upsert(nuevos).execute())
+                _EXISTENTES.update(v["id"] for v in nuevos)
+            if dt_rows:
+                _sb_retry(lambda: sb.table("jugadores_jornadas").upsert(dt_rows).execute())
+                acciones_hechas.append(f"{len(dt_rows)} DT")
+        except Exception as e:
+            print(f"   ❌ Error guardando DT: {e}")
 
     if necesita_stats_nuevos or es_en_curso or esta_en_curso_previo:
         try:
@@ -1919,6 +2070,9 @@ def sincronizar_en_vivo(sb: Client, esperar_si_vacio: bool = False, filtro_liga:
                 _sb_retry(lambda: sb.rpc("chequear_partidos_proximos_30m", {}).execute())
             except Exception:
                 pass
+
+            # Pasar a 'en_curso' partidos 'programado' cuya fecha/hora ya arrancó
+            _promover_programados_iniciados(sb, filtro_liga)
 
             activos = _partidos_activos_en_supabase(sb, filtro_liga)
             hora_log = datetime.now().strftime("%H:%M:%S")
@@ -2146,7 +2300,7 @@ def main():
         )
         return
 
-    # 3. Flujo normal: PRIMERO chequea y sigue los partidos en vivo
+    # 3. Flujo normal: PRIMERO chequea y sigue los partidos en vivo (promoviendo programados ya iniciados)
     print("📡 Verificando partidos en vivo antes de la sincronización general...")
     sincronizar_en_vivo(sb, esperar_si_vacio=False, filtro_liga=filtro_vivo)
 
@@ -2164,7 +2318,6 @@ def main():
         pass
 
     print("\n✅ Sincronización completa con Supabase.")
-
 
 
 if __name__ == "__main__":
