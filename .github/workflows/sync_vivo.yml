@@ -32,4 +32,4 @@ jobs:
       - name: Sincronizar jornadas y seguir partidos en vivo (cada 30s)
         env:
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
-        run: python cab_stats.py --liga todas
+        run: python cab_stats.py --vivo --esperar
