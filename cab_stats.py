@@ -9,7 +9,7 @@ en el código (admite tanto nombres completos como abreviaciones en los cruces).
   Antes de correrlo (PowerShell):
     $env:SUPABASE_SECRET_KEY="tu_clave"
 
-  python cab_stats.py                    # Sincroniza Superliga (por defecto)
+  python cab_stats.py                    # Detecta vivo/próximos 30m automáticamente o sincroniza
   python cab_stats.py --liga primera_a   # Sincroniza Primera A
   python cab_stats.py --liga todas       # Sincroniza Superliga y Primera A
   python cab_stats.py --vivo             # Bucle cada 30s para partidos en curso (ambos torneos)
@@ -26,7 +26,7 @@ import threading
 import time
 import unicodedata
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -303,6 +303,7 @@ TIPO_DISPOSITIVO = "movil"
 VERSION = "010000"
 TIMEOUT = (6, 20)
 INTERVALO_VIVO_SEG = 30
+TZ_AR = timezone(timedelta(hours=-3))
 
 _thread_local = threading.local()
 _sesion_cache = None
@@ -530,6 +531,18 @@ def _parse_fecha_iso(fecha_raw, hora_raw="") -> str:
     if h is None:
         h, mi = 21, 0
     return f"{y:04d}-{mo:02d}-{d:02d}T{h:02d}:{mi:02d}:00-03:00"
+
+
+def _parse_dt_ar(fecha_str: str) -> datetime | None:
+    if not fecha_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(fecha_str).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=TZ_AR)
+        return dt.astimezone(TZ_AR)
+    except Exception:
+        return None
 
 
 def _fecha_orden(p: dict):
@@ -1920,7 +1933,7 @@ def _extraer_cruces_torneo(fuente: dict, equipos_torneo: list | None = None) -> 
 
 
 # ==============================================================================
-# MODO EN VIVO (CONSULTA SUPABASE CADA 30S SOLO PARA PARTIDOS EN CURSO)
+# DETECCIÓN INICIAL Y MODO EN VIVO
 # ==============================================================================
 def _partidos_activos_en_supabase(sb: Client, filtro_liga: str | None = None) -> list:
     def _query():
@@ -1930,6 +1943,36 @@ def _partidos_activos_en_supabase(sb: Client, filtro_liga: str | None = None) ->
         return q.execute().data or []
 
     return _sb_retry(_query)
+
+
+def _hay_partidos_en_vivo_o_proxima_media_hora(sb: Client, filtro_liga: str | None = None) -> tuple[bool, int, int]:
+    """
+    Revisa en Supabase si hay partidos en curso actualmente o programados
+    dentro de los próximos 30 minutos (incluyendo hasta 2h hacia atrás por si
+    arrancó en horario pero sigue figurando como 'programado').
+    Devuelve: (debe_entrar_en_vivo, cant_en_curso, cant_proximos)
+    """
+    activos = _partidos_activos_en_supabase(sb, filtro_liga)
+    cant_en_curso = len(activos)
+
+    def _query_prog():
+        q = sb.table("partidos").select("id,fecha,torneo,estado").eq("estado", "programado")
+        if filtro_liga:
+            q = q.eq("torneo", filtro_liga)
+        return q.execute().data or []
+
+    programados = _sb_retry(_query_prog)
+    ahora = datetime.now(TZ_AR)
+    desde = ahora - timedelta(hours=2)
+    hasta = ahora + timedelta(minutes=30)
+
+    cant_proximos = 0
+    for p in programados:
+        dt_p = _parse_dt_ar(p.get("fecha"))
+        if dt_p and desde <= dt_p <= hasta:
+            cant_proximos += 1
+
+    return (cant_en_curso > 0 or cant_proximos > 0), cant_en_curso, cant_proximos
 
 
 def _resolver_id_api(p: dict, jor: int, fixture_api: list, equipos_por_id: dict, cruces: list):
@@ -1957,7 +2000,7 @@ def _resolver_id_api(p: dict, jor: int, fixture_api: list, equipos_por_id: dict,
     return cands[occ]["IdPartido"] if occ < len(cands) else None
 
 
-def sincronizar_en_vivo(sb: Client, esperar_si_vacio: bool = False, filtro_liga: str | None = None):
+def sincronizar_en_vivo(sb: Client, esperar_si_vacio: bool = False, filtro_liga: str | None = None, max_espera_vacio_seg: int | None = None):
     todos_equipos_db = _leer_todo(sb, "equipos")
     equipos_por_torneo = {}
     equipos_por_id = {}
@@ -1985,6 +2028,7 @@ def sincronizar_en_vivo(sb: Client, esperar_si_vacio: bool = False, filtro_liga:
         print(f"   📦 {slug.upper()}: {len(fx)} partidos en API")
 
     print(f"📡 Modo EN VIVO activo (chequeando Supabase cada {INTERVALO_VIVO_SEG}s)...")
+    inicio_vacio = None
 
     while True:
         try:
@@ -1995,10 +2039,16 @@ def sincronizar_en_vivo(sb: Client, esperar_si_vacio: bool = False, filtro_liga:
                 if not esperar_si_vacio:
                     print(f"[{hora_log}] ⏹️  No hay partidos en curso en Supabase. Finalizando modo en vivo.")
                     break
+                if inicio_vacio is None:
+                    inicio_vacio = time.monotonic()
+                elif max_espera_vacio_seg and (time.monotonic() - inicio_vacio) >= max_espera_vacio_seg:
+                    print(f"[{hora_log}] ⏹️  Se cumplió el tiempo máximo de espera sin partidos iniciados. Finalizando.")
+                    break
                 print(f"[{hora_log}] 💤 Sin partidos en curso en Supabase. Reintentando en {INTERVALO_VIVO_SEG}s...")
                 time.sleep(INTERVALO_VIVO_SEG)
                 continue
 
+            inicio_vacio = None
             print(f"\n[{hora_log}] 🔴 {len(activos)} partido(s) en seguimiento:")
             partidos_ids_activos = [str(p["id"]) for p in activos]
 
@@ -2191,11 +2241,19 @@ def main():
         sys.exit(f"❌ Torneo inválido '{liga_arg}'. Opciones válidas: {', '.join(TORNEOS_CONFIG.keys())}, todas")
 
     sb = get_supabase()
+    filtro_vivo = None if (not liga_arg or liga_arg == "todas") else liga_arg
 
     if modo_vivo:
-        filtro_vivo = None if (not liga_arg or liga_arg == "todas") else liga_arg
         sincronizar_en_vivo(sb, esperar_si_vacio=esperar, filtro_liga=filtro_vivo)
         return
+
+    # Lo primero que hace: fijarse si hay partidos en vivo o programados en la próxima media hora
+    if not args and not forzar:
+        hay_ventana_vivo, en_curso_cnt, proximos_cnt = _hay_partidos_en_vivo_o_proxima_media_hora(sb, filtro_vivo)
+        if hay_ventana_vivo:
+            print(f"⚡ Ventana en vivo detectada ({en_curso_cnt} en curso, {proximos_cnt} en los próximos 30 min). Iniciando --vivo --esperar...")
+            sincronizar_en_vivo(sb, esperar_si_vacio=True, filtro_liga=filtro_vivo, max_espera_vacio_seg=40 * 60)
+            return
 
     _construir_indice_jugadores(_leer_todo(sb, "jugadores", "id,nombre,apellido,equipo_id"))
     id_disp, key, base_v2 = acceso()
@@ -2218,7 +2276,7 @@ def main():
         sincronizar_torneo_completo(sb, base_v2, id_disp, key, t_slug, forzar=forzar)
 
     print("\n✅ Sincronización completa con Supabase.")
-    sincronizar_en_vivo(sb, filtro_liga=None if liga_arg in (None, "todas") else liga_arg)
+    sincronizar_en_vivo(sb, filtro_liga=filtro_vivo)
 
 
 if __name__ == "__main__":
